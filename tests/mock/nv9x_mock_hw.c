@@ -545,6 +545,13 @@ static void mock_gsp_dispatch_rpc(nv9x_mock_hw_t *hw)
                             (const uint8_t *)&info, (uint32_t)sizeof(info));
         return;
     }
+    if (fn == NV9X_RPC_FN_GSP_RM_CONTROL &&
+        hw->gsp_rpc_rx_len >= (uint32_t)sizeof(nv9x_disp_rm_ctrl_hdr_t)) {
+        nv9x_disp_rm_ctrl_hdr_t hdr;
+        memcpy(&hdr, hw->gsp_rpc_rx_buf, sizeof(hdr));
+        hw->last_rm_ctrl_hclass = hdr.hclass;
+        hw->last_rm_ctrl_cmd = hdr.cmd;
+    }
     if (fn == NV9X_RPC_FN_GSP_SET_SYSTEM_INFO ||
         fn == NV9X_RPC_FN_GSP_RM_ALLOC ||
         fn == NV9X_RPC_FN_GSP_RM_CONTROL ||
@@ -707,6 +714,13 @@ static uint32_t mock_mmio_read32(void *ctx, void *bar0_lin, uint32_t offset)
             val = hw->sec2_mailbox0;
         } else if (offset == NV9X_PSEC_FALCON_MAILBOX1) {
             val = hw->sec2_mailbox1;
+        } else if (offset == NV9X_PDISP_RG_LINE_COUNTER(0u) ||
+                   offset == NV9X_PDISP_RG_LINE_COUNTER(1u) ||
+                   offset == NV9X_PDISP_RG_LINE_COUNTER(2u) ||
+                   offset == NV9X_PDISP_RG_LINE_COUNTER(3u)) {
+            uint32_t vtotal = (hw->disp_vtotal > 0u) ? hw->disp_vtotal : 1485u;
+            hw->disp_scanline = (hw->disp_scanline + 512u) % vtotal;
+            val = hw->disp_scanline;
         }
     }
     mock_record_mmio(hw, offset, val, 0u);

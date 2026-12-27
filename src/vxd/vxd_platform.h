@@ -787,6 +787,129 @@ uint32_t nv9x_chan_pid_cleanup(nv9x_device_t *dev, uint32_t pid);
 int      nv9x_gsp_warm_unload(nv9x_device_t *dev, uint32_t timeout_ms);
 void     nv9x_gsp_destroy(nv9x_device_t *dev);
 
+/* ------------------------------------------------------------------ */
+/* Task 5: NVDisplay modesetting, cursor (0xC67A), gamma LUT, vblank  */
+/* ------------------------------------------------------------------ */
+
+#define NV9X_DISP_KERNEL_PID            0u
+#define NV9X_DISP_MAX_MODES             64u
+#define NV9X_DISP_CURSOR_BYTES          (NV9X_CURSOR_DIM * NV9X_CURSOR_DIM * 4u)
+#define NV9X_DISP_CURSOR_SLOT_SIZE      0x00010000u /* 64 KB aligned top slot */
+#define NV9X_DISP_CURSOR_OFF            (NV9X_BAR1_SCANOUT_SIZE - NV9X_DISP_CURSOR_SLOT_SIZE)
+#define NV9X_DISP_SCANOUT_BUDGET        NV9X_DISP_CURSOR_OFF
+#define NV9X_DISP_DEFAULT_VBLANK_LINES  45u
+#define NV9X_DISP_WAIT_VBLANK_DEF_MS    50u
+
+/* Symbolic BAR0 NVDisplay head scanline counter register offset (NV9X mock/shim). */
+#define NV9X_PDISP_RG_LINE_COUNTER(h)   (0x00616300u + ((uint32_t)(h) * 0x800u))
+
+/* NV9X RM_CONTROL sub-commands carried via NV9X_RPC_FN_GSP_RM_CONTROL (fn 76). */
+#define NV9X_DISP_CTRL_GET_EDID         0x00730101u
+#define NV9X_DISP_CTRL_MODESET          0x00730201u
+#define NV9X_DISP_CTRL_SET_CURSOR       0xC67A0101u
+#define NV9X_DISP_CTRL_SET_GAMMA_LUT    0x00730301u
+
+#pragma pack(push, 1)
+
+typedef struct nv9x_disp_rm_ctrl_hdr {
+    uint32_t client_handle;
+    uint32_t object_handle;
+    uint32_t hclass;
+    uint32_t cmd;
+    uint32_t head;
+    uint32_t payload_bytes;
+} nv9x_disp_rm_ctrl_hdr_t;
+
+typedef struct nv9x_disp_modeset_ctrl {
+    nv9x_disp_rm_ctrl_hdr_t hdr;
+    uint32_t                virt_width;
+    uint32_t                virt_height;
+    uint32_t                virt_bpp;
+    uint32_t                virt_refresh_hz;
+    uint32_t                phys_width;
+    uint32_t                phys_height;
+    uint32_t                phys_refresh_hz;
+    uint32_t                scanout_bpp;
+    uint32_t                pitch_bytes;
+    uint32_t                buffer_count;
+    uint32_t                flags;
+    uint32_t                scanout_off;
+    uint64_t                scanout_gpu_va;
+} nv9x_disp_modeset_ctrl_t;
+
+typedef struct nv9x_disp_cursor_ctrl {
+    nv9x_disp_rm_ctrl_hdr_t hdr;
+    int32_t                 x;
+    int32_t                 y;
+    uint32_t                visible;
+    uint32_t                dim;
+    uint64_t                cursor_gpu_va;
+    uint32_t                cursor_vram_off;
+    uint32_t                reserved;
+} nv9x_disp_cursor_ctrl_t;
+
+typedef struct nv9x_disp_gamma_ctrl {
+    nv9x_disp_rm_ctrl_hdr_t hdr;
+    nv9x_gamma_lut_t        lut;
+} nv9x_disp_gamma_ctrl_t;
+
+#pragma pack(pop)
+
+typedef struct nv9x_disp_state {
+    void                  *owner;
+    uint8_t                initialized;
+    uint8_t                scanout_bo_valid;
+    uint8_t                cursor_uploaded;
+    uint8_t                cursor_visible;
+    uint8_t                gamma_valid;
+    uint8_t                pad0[3];
+
+    uint32_t               native_width;
+    uint32_t               native_height;
+    uint32_t               native_refresh_hz;
+    uint32_t               phys_width;
+    uint32_t               phys_height;
+    uint32_t               phys_refresh_hz;
+
+    nv9x_mode_info_t       active_mode;
+    uint32_t               active_scanout_bpp;
+    uint32_t               scanout_bo_handle;
+    uint64_t               scanout_gpu_va;
+    uint64_t               scanout_vram_off;
+
+    int32_t                cursor_x;
+    int32_t                cursor_y;
+    uint32_t               cursor_vram_off;
+    uint64_t               cursor_gpu_va;
+    uint32_t               last_cursor_class;
+    uint32_t               last_scanline;
+
+    uint32_t               mode_count;
+    nv9x_mode_info_t       modes[NV9X_DISP_MAX_MODES];
+
+    uint32_t               cursor_argb[NV9X_CURSOR_DIM * NV9X_CURSOR_DIM];
+    nv9x_gamma_lut_t       gamma_lut;
+
+    /* Scratch command buffer kept off Ring-0 stack. */
+    nv9x_disp_gamma_ctrl_t gamma_ctrl_scratch;
+} nv9x_disp_state_t;
+
+int      nv9x_disp_init(nv9x_device_t *dev);
+void     nv9x_disp_destroy(nv9x_device_t *dev);
+int      nv9x_disp_probe_and_modeset(nv9x_device_t *dev, uint32_t w, uint32_t h,
+                                     uint32_t bpp, uint32_t refresh_hz);
+int      nv9x_disp_set_cursor(nv9x_device_t *dev, int32_t x, int32_t y,
+                              const uint32_t *argb64, int visible);
+int      nv9x_disp_set_gamma_lut(nv9x_device_t *dev,
+                                 const nv9x_gamma_lut_t *lut);
+uint32_t nv9x_disp_get_scanline(nv9x_device_t *dev);
+int      nv9x_disp_wait_vblank(nv9x_device_t *dev, uint32_t timeout_ms);
+int      nv9x_disp_list_modes(const nv9x_device_t *dev,
+                              nv9x_mode_info_t *out_modes,
+                              uint32_t max_modes, uint32_t *out_count);
+int      nv9x_disp_get_mode(const nv9x_device_t *dev,
+                            nv9x_mode_info_t *out_mode);
+
 #ifdef __cplusplus
 }
 #endif

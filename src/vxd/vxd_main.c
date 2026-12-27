@@ -111,9 +111,22 @@ int nv9x_vxd_init_to_stage(nv9x_device_t *dev, uint32_t max_stage)
         return 0;
     }
 
-    /* Stages 6..7 (DISPLAY, FULL) wired by Tasks 5-7. */
+    /* Stage 6: NVDisplay EDID probe, scanout BO, and initial desktop modeset. */
+    if (dev->init_stage < NV9X_STAGE_DISPLAY) {
+        rc = nv9x_disp_init(dev);
+        if (rc != 0) {
+            return rc;
+        }
+        dev->init_stage = NV9X_STAGE_DISPLAY;
+    }
+    if (max_stage <= NV9X_STAGE_DISPLAY) {
+        (void)nv9x_log_write(dev, "INIT", "BringupStage=6 halt after DISPLAY");
+        return 0;
+    }
+
+    /* Stage 7 (FULL / MiniVDD / VBE) wired by Tasks 6-7. */
     (void)nv9x_log_write(dev, "INIT",
-                         "stages > 5 not wired yet (requested=%u)", max_stage);
+                         "stages > 6 not wired yet (requested=%u)", max_stage);
     return 0;
 }
 
@@ -122,6 +135,7 @@ int nv9x_vxd_system_exit(nv9x_device_t *dev)
     if (dev == NULL) {
         return -EINVAL;
     }
+    nv9x_disp_destroy(dev);
     return nv9x_gsp_warm_unload(dev, NV9X_WARM_UNLOAD_TIMEOUT_MS);
 }
 
@@ -418,6 +432,135 @@ static int nv9x_ioctl_chan_fence(nv9x_device_t *dev, uint32_t pid, int is_wait,
     return rc;
 }
 
+static int nv9x_ioctl_mode_list(const nv9x_device_t *dev,
+                                void *out_buf, uint32_t out_len,
+                                uint32_t *bytes_ret)
+{
+    uint32_t max_modes;
+    uint32_t count = 0u;
+    int rc;
+
+    if (out_buf == NULL || out_len < (uint32_t)sizeof(nv9x_mode_info_t)) {
+        return -EINVAL;
+    }
+    max_modes = out_len / (uint32_t)sizeof(nv9x_mode_info_t);
+    rc = nv9x_disp_list_modes(dev, (nv9x_mode_info_t *)out_buf,
+                              max_modes, &count);
+    if (rc != 0) {
+        return rc;
+    }
+    if (bytes_ret != NULL) {
+        *bytes_ret = count * (uint32_t)sizeof(nv9x_mode_info_t);
+    }
+    return 0;
+}
+
+static int nv9x_ioctl_mode_set(nv9x_device_t *dev,
+                               const void *in_buf, uint32_t in_len,
+                               void *out_buf, uint32_t out_len,
+                               uint32_t *bytes_ret)
+{
+    nv9x_mode_info_t req;
+    int rc;
+
+    if (in_buf == NULL || in_len < (uint32_t)sizeof(req)) {
+        return -EINVAL;
+    }
+    memcpy(&req, in_buf, sizeof(req));
+    rc = nv9x_disp_probe_and_modeset(dev, req.width, req.height,
+                                     req.bpp, req.refresh_hz);
+    if (rc != 0) {
+        return rc;
+    }
+    if (out_buf != NULL && out_len >= (uint32_t)sizeof(req)) {
+        rc = nv9x_disp_get_mode(dev, (nv9x_mode_info_t *)out_buf);
+        if (rc != 0) {
+            return rc;
+        }
+        if (bytes_ret != NULL) {
+            *bytes_ret = (uint32_t)sizeof(req);
+        }
+    }
+    return 0;
+}
+
+static int nv9x_ioctl_mode_get(const nv9x_device_t *dev,
+                               void *out_buf, uint32_t out_len,
+                               uint32_t *bytes_ret)
+{
+    nv9x_mode_info_t mode;
+    int rc;
+
+    if (out_buf == NULL || out_len < (uint32_t)sizeof(mode)) {
+        return -EINVAL;
+    }
+    rc = nv9x_disp_get_mode(dev, &mode);
+    if (rc != 0) {
+        return rc;
+    }
+    memcpy(out_buf, &mode, sizeof(mode));
+    if (bytes_ret != NULL) {
+        *bytes_ret = (uint32_t)sizeof(mode);
+    }
+    return 0;
+}
+
+static int nv9x_ioctl_get_scanline(nv9x_device_t *dev,
+                                   void *out_buf, uint32_t out_len,
+                                   uint32_t *bytes_ret)
+{
+    uint32_t line;
+
+    if (out_buf == NULL || out_len < (uint32_t)sizeof(uint32_t)) {
+        return -EINVAL;
+    }
+    line = nv9x_disp_get_scanline(dev);
+    memcpy(out_buf, &line, sizeof(uint32_t));
+    if (bytes_ret != NULL) {
+        *bytes_ret = (uint32_t)sizeof(uint32_t);
+    }
+    return 0;
+}
+
+static int nv9x_ioctl_wait_vblank(nv9x_device_t *dev,
+                                  const void *in_buf, uint32_t in_len)
+{
+    uint32_t timeout_ms = NV9X_DISP_WAIT_VBLANK_DEF_MS;
+
+    if (in_buf != NULL && in_len >= (uint32_t)sizeof(uint32_t)) {
+        memcpy(&timeout_ms, in_buf, sizeof(uint32_t));
+    }
+    return nv9x_disp_wait_vblank(dev, timeout_ms);
+}
+
+static int nv9x_ioctl_cursor_set(nv9x_device_t *dev,
+                                 const void *in_buf, uint32_t in_len)
+{
+    nv9x_cursor_req_t req;
+    const uint32_t *argb64 = NULL;
+
+    if (in_buf == NULL || in_len < (uint32_t)sizeof(req)) {
+        return -EINVAL;
+    }
+    memcpy(&req, in_buf, sizeof(req));
+    if (req.argb64_user_ptr != 0ULL) {
+        if (sizeof(uintptr_t) == 4u && (req.argb64_user_ptr >> 32) != 0ULL) {
+            return -EINVAL;
+        }
+        argb64 = (const uint32_t *)(uintptr_t)req.argb64_user_ptr;
+    }
+    return nv9x_disp_set_cursor(dev, req.x, req.y, argb64, (req.visible != 0u) ? 1 : 0);
+}
+
+static int nv9x_ioctl_set_gamma_lut(nv9x_device_t *dev,
+                                    const void *in_buf, uint32_t in_len)
+{
+    if (in_buf == NULL || in_len < (uint32_t)sizeof(nv9x_gamma_lut_t)) {
+        return -EINVAL;
+    }
+    return nv9x_disp_set_gamma_lut(dev, (const nv9x_gamma_lut_t *)in_buf);
+}
+
 int nv9x_vxd_ioctl(nv9x_device_t *dev, uint32_t pid, uint32_t code,
                    const void *in_buf, uint32_t in_len,
                    void *out_buf, uint32_t out_len, uint32_t *bytes_ret)
@@ -432,6 +575,19 @@ int nv9x_vxd_ioctl(nv9x_device_t *dev, uint32_t pid, uint32_t code,
     switch (code) {
     case NV9X_IOCTL_GET_CAPS:
         return nv9x_ioctl_get_caps(dev, out_buf, out_len, bytes_ret);
+    case NV9X_IOCTL_MODE_LIST:
+        return nv9x_ioctl_mode_list(dev, out_buf, out_len, bytes_ret);
+    case NV9X_IOCTL_MODE_SET:
+        return nv9x_ioctl_mode_set(dev, in_buf, in_len,
+                                   out_buf, out_len, bytes_ret);
+    case NV9X_IOCTL_MODE_GET:
+        return nv9x_ioctl_mode_get(dev, out_buf, out_len, bytes_ret);
+    case NV9X_IOCTL_GET_SCANLINE:
+        return nv9x_ioctl_get_scanline(dev, out_buf, out_len, bytes_ret);
+    case NV9X_IOCTL_WAIT_VBLANK:
+        return nv9x_ioctl_wait_vblank(dev, in_buf, in_len);
+    case NV9X_IOCTL_CURSOR_SET:
+        return nv9x_ioctl_cursor_set(dev, in_buf, in_len);
     case NV9X_IOCTL_RELOAD_CONFIG:
         return nv9x_ioctl_reload_config(dev, out_buf, out_len, bytes_ret);
     case NV9X_IOCTL_BO_ALLOC:
@@ -463,6 +619,8 @@ int nv9x_vxd_ioctl(nv9x_device_t *dev, uint32_t pid, uint32_t code,
                                      out_buf, out_len, bytes_ret);
     case NV9X_IOCTL_BLIT_2D:
         return nv9x_ioctl_blit_2d(dev, pid, in_buf, in_len);
+    case NV9X_IOCTL_SET_GAMMA_LUT:
+        return nv9x_ioctl_set_gamma_lut(dev, in_buf, in_len);
     default:
         return -ENOSYS;
     }

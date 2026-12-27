@@ -1,0 +1,212 @@
+; SPDX-License-Identifier: MIT
+; Windows 98 SE Display Driver Setup Information (NV9X: RTX 3080 / RTX 40-series)
+; Private VxD Device ID: 0x7D90 (nv9x.vxd)
+; Control Panel Applet & Display Properties Shell Extension: {7D90C001-4E56-3958-9853-454746583031}
+; Note: Proprietary GSP firmware (GSPGA10X.BIN) is NOT bundled; extract locally
+; with tools/extract_gsp_firmware.py and place in C:\WINDOWS\SYSTEM\GSPGA10X.BIN.
+
+[Version]
+Signature="$CHICAGO$"
+Class=Display
+ClassGUID={4d36e968-e325-11ce-bfc1-08002be10318}
+Provider=%NV9X_PROVIDER%
+DriverVer=12/26/2026,1.0.0.1
+
+[Manufacturer]
+%NV9X_MFG%=NV9X_Models
+
+[NV9X_Models]
+; Ampere GA102 (7 IDs)
+%NV9X_2203%=NV9X_Install,PCI\VEN_10DE&DEV_2203
+%NV9X_2204%=NV9X_Install,PCI\VEN_10DE&DEV_2204
+%NV9X_2206%=NV9X_Install,PCI\VEN_10DE&DEV_2206
+%NV9X_2207%=NV9X_Install,PCI\VEN_10DE&DEV_2207
+%NV9X_2208%=NV9X_Install,PCI\VEN_10DE&DEV_2208
+%NV9X_220A%=NV9X_Install,PCI\VEN_10DE&DEV_220A
+%NV9X_2216%=NV9X_Install,PCI\VEN_10DE&DEV_2216
+; Ada Lovelace AD102 (3 IDs)
+%NV9X_2684%=NV9X_Install,PCI\VEN_10DE&DEV_2684
+%NV9X_2685%=NV9X_Install,PCI\VEN_10DE&DEV_2685
+%NV9X_2689%=NV9X_Install,PCI\VEN_10DE&DEV_2689
+; Ada Lovelace AD103 (4 IDs)
+%NV9X_2702%=NV9X_Install,PCI\VEN_10DE&DEV_2702
+%NV9X_2704%=NV9X_Install,PCI\VEN_10DE&DEV_2704
+%NV9X_2705%=NV9X_Install,PCI\VEN_10DE&DEV_2705
+%NV9X_2709%=NV9X_Install,PCI\VEN_10DE&DEV_2709
+; Ada Lovelace AD104 (4 IDs)
+%NV9X_2782%=NV9X_Install,PCI\VEN_10DE&DEV_2782
+%NV9X_2783%=NV9X_Install,PCI\VEN_10DE&DEV_2783
+%NV9X_2786%=NV9X_Install,PCI\VEN_10DE&DEV_2786
+%NV9X_2788%=NV9X_Install,PCI\VEN_10DE&DEV_2788
+; Ada Lovelace AD106 / AD107 (4 IDs)
+%NV9X_2803%=NV9X_Install,PCI\VEN_10DE&DEV_2803
+%NV9X_2805%=NV9X_Install,PCI\VEN_10DE&DEV_2805
+%NV9X_2808%=NV9X_Install,PCI\VEN_10DE&DEV_2808
+%NV9X_2882%=NV9X_Install,PCI\VEN_10DE&DEV_2882
+
+[SourceDisksNames]
+1=%NV9X_DISK%,,1
+
+[SourceDisksFiles]
+NV9X.VXD=1
+NV9X.DRV=1
+NVDD32.DLL=1
+NVGL9X.DLL=1
+SGL.DLL=1
+SGLHW.INI=1
+VBEAF.DRV=1
+GLIDE2X.OVL=1
+GLIDE2X.DLL=1
+GLIDE3X.DLL=1
+NV9X.CPL=1
+NV9X.INF=1
+INSTALL.BAT=1
+
+[DestinationDirs]
+DefaultDestDir=11
+NV9X.CopySys=11
+NV9X.CopyWin=10
+NV9X.CopyRoot=30
+NV9X.CopyPkg=30,DRIVERS\NV9X
+
+[NV9X_Install]
+CopyFiles=NV9X.CopySys,NV9X.CopyWin,NV9X.CopyRoot,NV9X.CopyPkg
+AddReg=NV9X.AddReg.Driver,NV9X.AddReg.ShellExt,NV9X.AddReg.Config
+
+[NV9X.CopySys]
+NV9X.VXD
+NV9X.DRV
+NVDD32.DLL
+NVGL9X.DLL
+SGL.DLL
+GLIDE2X.OVL
+GLIDE2X.DLL
+GLIDE3X.DLL
+NV9X.CPL
+
+[NV9X.CopyWin]
+SGLHW.INI
+
+[NV9X.CopyRoot]
+VBEAF.DRV
+
+[NV9X.CopyPkg]
+NV9X.INF
+INSTALL.BAT
+
+[NV9X.AddReg.Driver]
+HKR,,Ver,,4.0
+HKR,,DevLoader,,*vdd
+HKR,DEFAULT,Mode,,"32,1024,768"
+HKR,DEFAULT,drv,,nv9x.drv
+HKR,DEFAULT,drv2,,nv9x.drv
+HKR,DEFAULT,vdd,,"*vdd,*vflatd"
+HKR,DEFAULT,minivdd,,nv9x.vxd
+HKR,DEFAULT,minivdd2,,nv9x.vxd
+HKR,DEFAULT,RefreshRate,,-1
+HKR,DEFAULT,DDC,,1
+HKR,INFO,ChipType,,"NVIDIA RTX 30/40 (GA102/AD10x)"
+HKR,INFO,DriverVxD,,"nv9x.vxd"
+HKR,INFO,VxDID,1,90,7D,00,00
+HKLM,"Software\Microsoft\Windows\CurrentVersion\OpenGLdrivers","nvgl9x",,"%11%\nvgl9x.dll"
+
+[NV9X.AddReg.ShellExt]
+HKCR,"CLSID\{7D90C001-4E56-3958-9853-454746583031}",,,"NV9X Graphics Control Panel Extension"
+HKCR,"CLSID\{7D90C001-4E56-3958-9853-454746583031}\InProcServer32",,,"%11%\nv9x.cpl"
+HKCR,"CLSID\{7D90C001-4E56-3958-9853-454746583031}\InProcServer32","ThreadingModel",,"Apartment"
+HKR,"shellex\PropertySheetHandlers\NV9XPanels",,,"{7D90C001-4E56-3958-9853-454746583031}"
+HKLM,"Software\Microsoft\Windows\CurrentVersion\Controls Folder\Display\shellex\PropertySheetHandlers\NV9XPanels",,,"{7D90C001-4E56-3958-9853-454746583031}"
+
+[NV9X.AddReg.Config]
+; [Display]
+HKLM,"Software\NV9X\Display","ScaleAllModes",0x00010001,0
+HKLM,"Software\NV9X\Display","BrightnessMilli",0x00010001,1000
+HKLM,"Software\NV9X\Display","ContrastMilli",0x00010001,1000
+HKLM,"Software\NV9X\Display","GammaMilli",0x00010001,1000
+HKLM,"Software\NV9X\Display","WarmDosUnload",0x00010001,1
+HKLM,"Software\NV9X\Display","SerialLog",0x00010001,0
+HKLM,"Software\NV9X\Display","BringupStage",0x00010001,7
+HKLM,"Software\NV9X\Display","EnableTrayIcon",0x00010001,0
+HKLM,"Software\NV9X\Display","DibEngine",0x00010001,1
+
+; [Direct3D]
+HKLM,"Software\NV9X\Direct3D","VSyncMode",0x00010001,0
+HKLM,"Software\NV9X\Direct3D","MaxPendingFrames",0x00010001,2
+HKLM,"Software\NV9X\Direct3D","EnableHwTnL",0x00010001,1
+HKLM,"Software\NV9X\Direct3D","ReportedVramMB",0x00010001,256
+HKLM,"Software\NV9X\Direct3D","Anisotropy",0x00010001,0
+HKLM,"Software\NV9X\Direct3D","Trilinear",0x00010001,1
+HKLM,"Software\NV9X\Direct3D","LodBiasQuarterSteps",0x00010001,0
+HKLM,"Software\NV9X\Direct3D","EnableDxt",0x00010001,1
+HKLM,"Software\NV9X\Direct3D","EnableWBuffer",0x00010001,1
+HKLM,"Software\NV9X\Direct3D","AltTexelCenter",0x00010001,0
+
+; [OpenGL]
+HKLM,"Software\NV9X\OpenGL","VSyncMode",0x00010001,0
+HKLM,"Software\NV9X\OpenGL","Anisotropy",0x00010001,0
+HKLM,"Software\NV9X\OpenGL","TextureBitDepth",0x00010001,0
+HKLM,"Software\NV9X\OpenGL","DepthPrecision",0x00010001,0
+HKLM,"Software\NV9X\OpenGL","EnableS3tc",0x00010001,1
+HKLM,"Software\NV9X\OpenGL","LimitExtensions4KB",0x00010001,1
+HKLM,"Software\NV9X\OpenGL","MaxGlVersion",0x00010001,0
+
+; [Glide]
+HKLM,"Software\NV9X\Glide","BoardType",0x00010001,0
+HKLM,"Software\NV9X\Glide","Voodoo2PixelCenterFix",0x00010001,1
+HKLM,"Software\NV9X\Glide","StripSnapBias",0x00010001,1
+HKLM,"Software\NV9X\Glide","InternalRes",0x00010001,0
+HKLM,"Software\NV9X\Glide","VSyncMode",0x00010001,0
+HKLM,"Software\NV9X\Glide","GammaMilli",0x00010001,1300
+HKLM,"Software\NV9X\Glide","TexFilter",0x00010001,0
+HKLM,"Software\NV9X\Glide","EnableDither",0x00010001,1
+HKLM,"Software\NV9X\Glide","LfbMode",0x00010001,0
+
+; [PowerVR]
+HKLM,"Software\NV9X\PowerVR","FullRGBGouraud",0x00010001,0
+HKLM,"Software\NV9X\PowerVR","HwProfile",0x00010001,0
+HKLM,"Software\NV9X\PowerVR","RegionSize",0x00010001,32
+HKLM,"Software\NV9X\PowerVR","SW_XRegionSize",0x00010001,32
+HKLM,"Software\NV9X\PowerVR","SW_YRegionSize",0x00010001,32
+HKLM,"Software\NV9X\PowerVR","AlphaSort",0x00010001,0
+HKLM,"Software\NV9X\PowerVR","EnableShadowVolumes",0x00010001,1
+HKLM,"Software\NV9X\PowerVR","TexFilter",0x00010001,0
+HKLM,"Software\NV9X\PowerVR","ResScale",0x00010001,0
+HKLM,"Software\NV9X\PowerVR","EnableFog",0x00010001,1
+HKLM,"Software\NV9X\PowerVR","EnableDither",0x00010001,1
+HKLM,"Software\NV9X\PowerVR","EnableCaptureHotkey",0x00010001,0
+
+; [DOS]
+HKLM,"Software\NV9X\DOS","DosScaling",0x00010001,0
+HKLM,"Software\NV9X\DOS","DosFilter",0x00010001,0
+HKLM,"Software\NV9X\DOS","VgaRetraceMode",0x00010001,0
+HKLM,"Software\NV9X\DOS","VbeVramMB",0x00010001,32
+HKLM,"Software\NV9X\DOS","EnableVbeLfb",0x00010001,1
+HKLM,"Software\NV9X\DOS","EnableVbeAf",0x00010001,1
+HKLM,"Software\NV9X\DOS","TextFont",0x00010001,0
+
+[Strings]
+NV9X_PROVIDER="NV9X Open Driver Project"
+NV9X_MFG="NVIDIA (NV9X Open Driver)"
+NV9X_DISK="NV9X Windows 98 SE Driver Package"
+NV9X_2203="NVIDIA GeForce RTX 3090 Ti (NV9X)"
+NV9X_2204="NVIDIA GeForce RTX 3090 (NV9X)"
+NV9X_2206="NVIDIA GeForce RTX 3080 10GB (NV9X)"
+NV9X_2207="NVIDIA GeForce RTX 3070 Ti GA102 (NV9X)"
+NV9X_2208="NVIDIA GeForce RTX 3080 Ti (NV9X)"
+NV9X_220A="NVIDIA GeForce RTX 3080 12GB (NV9X)"
+NV9X_2216="NVIDIA GeForce RTX 3080 LHR (NV9X)"
+NV9X_2684="NVIDIA GeForce RTX 4090 (NV9X)"
+NV9X_2685="NVIDIA GeForce RTX 4090 D (NV9X)"
+NV9X_2689="NVIDIA GeForce RTX 4070 Ti SUPER AD102 (NV9X)"
+NV9X_2702="NVIDIA GeForce RTX 4080 SUPER (NV9X)"
+NV9X_2704="NVIDIA GeForce RTX 4080 (NV9X)"
+NV9X_2705="NVIDIA GeForce RTX 4070 Ti SUPER (NV9X)"
+NV9X_2709="NVIDIA GeForce RTX 4070 AD103 (NV9X)"
+NV9X_2782="NVIDIA GeForce RTX 4070 Ti (NV9X)"
+NV9X_2783="NVIDIA GeForce RTX 4070 SUPER (NV9X)"
+NV9X_2786="NVIDIA GeForce RTX 4070 (NV9X)"
+NV9X_2788="NVIDIA GeForce RTX 4060 Ti AD104 (NV9X)"
+NV9X_2803="NVIDIA GeForce RTX 4060 Ti 8GB (NV9X)"
+NV9X_2805="NVIDIA GeForce RTX 4060 Ti 16GB (NV9X)"
+NV9X_2808="NVIDIA GeForce RTX 4060 AD106 (NV9X)"
+NV9X_2882="NVIDIA GeForce RTX 4060 (NV9X)"

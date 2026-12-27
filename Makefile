@@ -26,9 +26,106 @@ test: host
 dist-dir:
 	mkdir -p $(DIST_DIR)
 
+# Open Watcom v2 toolchain binaries
+WCC386 ?= $(WATCOM)/binl64/wcc386
+WCC16  ?= $(WATCOM)/binl64/wcc
+WASM   ?= $(WATCOM)/binl64/wasm
+WLINK  ?= $(WATCOM)/binl64/wlink
+
+OW_OBJ_DIR := $(BUILD_DIR)/ow
+
+VXD_SRCS := \
+	src/common/nv9x_config.c \
+	src/vxd/pci_bar_pat.c \
+	src/vxd/vram_vmm.c \
+	src/vxd/gsp_radix3.c \
+	src/vxd/gsp_boot_rpc.c \
+	src/vxd/nvdisplay.c \
+	src/vxd/vxd_main.c
+
+VXD_OBJS := $(patsubst %.c,$(OW_OBJ_DIR)/%.obj,$(notdir $(VXD_SRCS))) $(OW_OBJ_DIR)/vxd_entry.obj
+
+DRV16_OBJS := $(OW_OBJ_DIR)/nv9x_drv.obj $(OW_OBJ_DIR)/drv16_entry.obj
+
+VXD_CFLAGS := -3s -s -zl -zdp -wx -fpc -i=$(WATCOM)/h -i=include -i=src/vxd
+DRV16_CFLAGS := -zu -bt=windows -ml -s -zl -wx -i=$(WATCOM)/h -i=include -i=src/drv16
+
 # Milestone build targets — populated by Tasks 5, 8, 12, 13, 14, 15, and 16.
-m1: host dist-dir
-	@echo "[m1] Host build complete (NV9X.VXD / NV9X.DRV / NV9X.INF added in Task 5)."
+m1: host dist-dir $(DIST_DIR)/NV9X.VXD $(DIST_DIR)/NV9X.DRV $(DIST_DIR)/NV9X.INF $(DIST_DIR)/INSTALL.BAT
+	@echo "[m1] Built NV9X.VXD, NV9X.DRV, NV9X.INF, and INSTALL.BAT under $(DIST_DIR)."
+
+$(OW_OBJ_DIR):
+	mkdir -p $(OW_OBJ_DIR)
+
+$(OW_OBJ_DIR)/nv9x_config.obj: src/common/nv9x_config.c include/nv9x_config.h include/nv9x_pci_ids.h | $(OW_OBJ_DIR)
+	$(WCC386) $(VXD_CFLAGS) -fo=$@ $<
+
+$(OW_OBJ_DIR)/pci_bar_pat.obj: src/vxd/pci_bar_pat.c src/vxd/vxd_platform.h | $(OW_OBJ_DIR)
+	$(WCC386) $(VXD_CFLAGS) -fo=$@ $<
+
+$(OW_OBJ_DIR)/vram_vmm.obj: src/vxd/vram_vmm.c src/vxd/vxd_platform.h include/nv9x_pushbuf.h | $(OW_OBJ_DIR)
+	$(WCC386) $(VXD_CFLAGS) -fo=$@ $<
+
+$(OW_OBJ_DIR)/gsp_radix3.obj: src/vxd/gsp_radix3.c src/vxd/vxd_platform.h | $(OW_OBJ_DIR)
+	$(WCC386) $(VXD_CFLAGS) -fo=$@ $<
+
+$(OW_OBJ_DIR)/gsp_boot_rpc.obj: src/vxd/gsp_boot_rpc.c src/vxd/vxd_platform.h include/nv9x_pushbuf.h | $(OW_OBJ_DIR)
+	$(WCC386) $(VXD_CFLAGS) -fo=$@ $<
+
+$(OW_OBJ_DIR)/nvdisplay.obj: src/vxd/nvdisplay.c src/vxd/vxd_platform.h | $(OW_OBJ_DIR)
+	$(WCC386) $(VXD_CFLAGS) -fo=$@ $<
+
+$(OW_OBJ_DIR)/vxd_main.obj: src/vxd/vxd_main.c src/vxd/vxd_platform.h | $(OW_OBJ_DIR)
+	$(WCC386) $(VXD_CFLAGS) -fo=$@ $<
+
+$(OW_OBJ_DIR)/vxd_entry.obj: src/vxd/vxd_entry.asm | $(OW_OBJ_DIR)
+	$(WASM) -3p -mf -zq -fo=$@ $<
+
+$(DIST_DIR)/NV9X.VXD: $(VXD_OBJS) | dist-dir
+	@printf '%s\n' \
+		'format windows vxd' \
+		'name $@' \
+		'option nodefaultlibs' \
+		'option map=$(OW_OBJ_DIR)/nv9x_vxd.map' \
+		'export NV9X_DDB.1' \
+		'library $(WATCOM)/lib386/dos/clib3s.lib' \
+		> $(OW_OBJ_DIR)/nv9x_vxd.lnk
+	@for obj in $(VXD_OBJS); do echo "file $$obj" >> $(OW_OBJ_DIR)/nv9x_vxd.lnk; done
+	$(WLINK) @$(OW_OBJ_DIR)/nv9x_vxd.lnk
+
+$(OW_OBJ_DIR)/nv9x_drv.obj: src/drv16/nv9x_drv.c src/drv16/nv9x_drv.h include/nv9x_abi.h include/nv9x_pci_ids.h | $(OW_OBJ_DIR)
+	$(WCC16) $(DRV16_CFLAGS) -fo=$@ $<
+
+$(OW_OBJ_DIR)/drv16_entry.obj: src/drv16/drv16_entry.asm | $(OW_OBJ_DIR)
+	$(WASM) -2p -ml -zq -fo=$@ $<
+
+$(DIST_DIR)/NV9X.DRV: $(DRV16_OBJS) src/drv16/nv9x_drv.def | dist-dir
+	@printf '%s\n' \
+		'format windows dll' \
+		'name $@' \
+		'option nodefaultlibs' \
+		"option description 'NV9X Windows 98 SE 16-bit Display Driver'" \
+		'option heapsize=4096' \
+		"segment '_DATA' fixed" \
+		"segment '_BSS' fixed" \
+		'option map=$(OW_OBJ_DIR)/nv9x_drv.map' \
+		'export ENABLE.1' \
+		'export DISABLE.2' \
+		'export BITBLT.3' \
+		'export CONTROL.4' \
+		'export SETCURSOR.5' \
+		'export MOVECURSOR.6' \
+		'export ENUMDFONTS.7' \
+		'export GETDRIVERINFO.8' \
+		> $(OW_OBJ_DIR)/nv9x_drv.lnk
+	@for obj in $(DRV16_OBJS); do echo "file $$obj" >> $(OW_OBJ_DIR)/nv9x_drv.lnk; done
+	$(WLINK) @$(OW_OBJ_DIR)/nv9x_drv.lnk
+
+$(DIST_DIR)/NV9X.INF: inf/nv9x.inf | dist-dir
+	cp $< $@
+
+$(DIST_DIR)/INSTALL.BAT: inf/install.bat | dist-dir
+	cp $< $@
 
 m2: m1
 	@echo "[m2] Milestone 2 target placeholder (VBEAF.DRV added in Task 8)."

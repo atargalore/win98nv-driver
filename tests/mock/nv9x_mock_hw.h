@@ -223,6 +223,12 @@ struct nv9x_mock_hw {
     uint8_t                vga_seq_idx;
     uint8_t                vga_gc_idx;
     uint8_t                vga_pad;
+
+    /* Task 5: NVDisplay scanline counter & RM_CONTROL observability */
+    uint32_t               disp_scanline;
+    uint32_t               disp_vtotal;
+    uint32_t               last_rm_ctrl_hclass;
+    uint32_t               last_rm_ctrl_cmd;
 };
 
 void     nv9x_mock_hw_init(nv9x_mock_hw_t *hw, uint16_t pci_dev_id,
