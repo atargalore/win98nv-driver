@@ -18,15 +18,42 @@ target_include_directories(nv9x_common PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/include
 )
 
-# Later milestones add Ring-0 VxD host-test objects (with -Wframe-larger-than=512),
-# host tools under tools/, and Win32 PE targets under CMAKE_CROSSCOMPILING.
+# Ring-0 VxD host-testable core (zero FP, stack frames strictly <= 512 bytes).
+add_library(nv9x_vxd_core STATIC
+    src/vxd/pci_bar_pat.c
+    src/vxd/vxd_main.c
+)
+target_include_directories(nv9x_vxd_core PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/vxd
+)
+target_link_libraries(nv9x_vxd_core PUBLIC nv9x_common)
+target_compile_options(nv9x_vxd_core PRIVATE
+    -Wframe-larger-than=512
+    -Werror=frame-larger-than=512
+)
+
+# Later milestones add host tools under tools/ and Win32 PE targets under CMAKE_CROSSCOMPILING.
 
 if(NV9X_BUILD_TESTS AND NOT CMAKE_CROSSCOMPILING)
     enable_testing()
+
+    add_library(nv9x_mock_hw STATIC
+        tests/mock/nv9x_mock_hw.c
+    )
+    target_include_directories(nv9x_mock_hw PUBLIC
+        ${CMAKE_CURRENT_SOURCE_DIR}/tests/mock
+    )
+    target_link_libraries(nv9x_mock_hw PUBLIC nv9x_vxd_core)
 
     add_executable(test_m1_abi_and_pci
         tests/test_m1_abi_and_pci.c
     )
     target_link_libraries(test_m1_abi_and_pci PRIVATE nv9x_common)
     add_test(NAME test_m1_abi_and_pci COMMAND test_m1_abi_and_pci)
+
+    add_executable(test_m1_pci_pat_bootstage
+        tests/test_m1_pci_pat_bootstage.c
+    )
+    target_link_libraries(test_m1_pci_pat_bootstage PRIVATE nv9x_vxd_core nv9x_mock_hw)
+    add_test(NAME test_m1_pci_pat_bootstage COMMAND test_m1_pci_pat_bootstage)
 endif()
