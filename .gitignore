@@ -1,0 +1,22 @@
+# Build and staging directories
+build/
+dist/
+
+# Proprietary NVIDIA firmware blobs (never commit)
+*.bin
+*.BIN
+GSPGA10X.BIN
+gsp_ga10x.bin
+gsp_tu10x.bin
+
+# Local toolchains, caches, and agent metadata
+.android/
+.cache/
+.gemini/
+.gradle/
+.local/
+.npm/
+.bash_logout
+.bashrc
+.profile
+.gitconfig
