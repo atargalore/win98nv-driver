@@ -656,27 +656,50 @@ static int r3_validate_elf_and_digest(nv9x_device_t *dev, void *fh,
             continue;
         }
         name = (const char *)(scratch + name_off);
-        if (strcmp(name, ".fwimage") == 0) {
-            sec.fwimage_off = sh_off;
-            sec.fwimage_size = sh_sz;
-            sec.has_fwimage = 1u;
-        } else if (strcmp(name, ".fwsignature_ga10x") == 0 ||
-                   strcmp(name, ".fwsignature_ad10x") == 0 ||
-                   strcmp(name, ".fwsignature") == 0) {
-            sec.fwsig_off = sh_off;
-            sec.fwsig_size = sh_sz;
-            sec.has_fwsig = 1u;
-        } else if (strcmp(name, ".fwversion") == 0) {
-            sec.fwver_off = sh_off;
-            sec.fwver_size = sh_sz;
-            sec.has_fwver = 1u;
-        } else if (strcmp(name, ".fwbootloader") == 0) {
-            sec.boot_off = sh_off;
-            sec.boot_size = sh_sz;
-        } else if (strcmp(name, ".fwdigest") == 0) {
-            sec.digest_off = sh_off;
-            sec.digest_size = sh_sz;
-            sec.has_digest = 1u;
+        if (strcmp(name, ".fwimage") == 0 ||
+            strcmp(name, ".fwsignature_ga10x") == 0 ||
+            strcmp(name, ".fwsignature_ad10x") == 0 ||
+            strcmp(name, ".fwsignature") == 0 ||
+            strcmp(name, ".fwversion") == 0 ||
+            strcmp(name, ".fwbootloader") == 0 ||
+            strcmp(name, ".fwdigest") == 0) {
+            if (sh_type == NV9X_ELF_SHT_NOBITS) {
+                (void)nv9x_log_write(dev, "FW_LOAD",
+                                     "firmware section %s is SHT_NOBITS in %s",
+                                     name, path);
+                rc = -EBADMSG;
+                goto out;
+            }
+            if (sh_off > file_size || sh_sz > (file_size - sh_off) ||
+                sh_off > 0xFFFFFFFFULL || sh_sz > 0xFFFFFFFFULL) {
+                (void)nv9x_log_write(dev, "FW_LOAD",
+                                     "firmware section %s out of bounds in %s",
+                                     name, path);
+                rc = -EBADMSG;
+                goto out;
+            }
+            if (strcmp(name, ".fwimage") == 0) {
+                sec.fwimage_off = sh_off;
+                sec.fwimage_size = sh_sz;
+                sec.has_fwimage = 1u;
+            } else if (strcmp(name, ".fwsignature_ga10x") == 0 ||
+                       strcmp(name, ".fwsignature_ad10x") == 0 ||
+                       strcmp(name, ".fwsignature") == 0) {
+                sec.fwsig_off = sh_off;
+                sec.fwsig_size = sh_sz;
+                sec.has_fwsig = 1u;
+            } else if (strcmp(name, ".fwversion") == 0) {
+                sec.fwver_off = sh_off;
+                sec.fwver_size = sh_sz;
+                sec.has_fwver = 1u;
+            } else if (strcmp(name, ".fwbootloader") == 0) {
+                sec.boot_off = sh_off;
+                sec.boot_size = sh_sz;
+            } else if (strcmp(name, ".fwdigest") == 0) {
+                sec.digest_off = sh_off;
+                sec.digest_size = sh_sz;
+                sec.has_digest = 1u;
+            }
         }
     }
 

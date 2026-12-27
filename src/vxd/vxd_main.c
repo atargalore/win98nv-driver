@@ -93,6 +93,12 @@ int nv9x_vxd_init_to_stage(nv9x_device_t *dev, uint32_t max_stage)
 
     /* Stage 5: GSP-RM r570 boot, GSP_INIT_DONE handshake, staging free & MM init. */
     if (dev->init_stage < NV9X_STAGE_GSP_BOOT) {
+        if (dev->gsp == NULL || dev->gsp->radix3.valid == 0u) {
+            rc = nv9x_gsp_stage_fw(dev, NV9X_GSP_DEFAULT_FW_PATH);
+            if (rc != 0) {
+                return rc;
+            }
+        }
         rc = nv9x_gsp_start_and_handshake(dev);
         if (rc != 0) {
             nv9x_gsp_release_staging(dev);

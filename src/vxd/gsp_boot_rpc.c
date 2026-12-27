@@ -12,12 +12,24 @@
 #include <string.h>
 
 #define NV9X_GSP_POOL_SLOTS         4u
-#define NV9X_GSP_MAX_POLL_ITERS     2000u
+#define NV9X_GSP_MAX_POLL_NO_CLOCK  2000u
+#define NV9X_GSP_STUCK_CLOCK_LIMIT  10000000u
 #define NV9X_GSP_HANDLE_MASK        0x00FFu
 #define NV9X_GSP_HANDLE_SHIFT       8u
 #define NV9X_GSP_MAX_CHAN_GEN       0x00FFFFFFu
 #define NV9X_RM_CLIENT_HANDLE       0xC1000001u
 #define NV9X_RM_DEVICE_HANDLE       0xD1000001u
+#define NV9X_PCIE_FLR_WAIT_MS       100u
+
+#if defined(__GNUC__) || defined(__clang__)
+#define NV9X_COMPILER_BARRIER() __asm__ __volatile__("" ::: "memory")
+#elif defined(__WATCOMC__)
+static void nv9x_watcom_barrier(void);
+#pragma aux nv9x_watcom_barrier = "nop" modify [];
+#define NV9X_COMPILER_BARRIER() nv9x_watcom_barrier()
+#else
+#define NV9X_COMPILER_BARRIER() do { } while (0)
+#endif
 
 /* Static pool keeps ~136 KB/device off the Ring-0 stack (<< 8 MB budget). */
 static nv9x_gsp_state_t g_gsp_pool[NV9X_GSP_POOL_SLOTS];
@@ -28,6 +40,24 @@ static uint64_t gsp_now_ms(const nv9x_device_t *dev)
         return dev->ops->now_ms(dev->ops->ctx);
     }
     return 0ULL;
+}
+
+static int gsp_poll_timed_out(const nv9x_device_t *dev, uint32_t iters,
+                              uint64_t deadline_ms, uint64_t *out_now)
+{
+    uint64_t now;
+
+    if (dev == NULL || dev->ops == NULL || dev->ops->now_ms == NULL) {
+        return (iters >= NV9X_GSP_MAX_POLL_NO_CLOCK);
+    }
+    if (iters >= NV9X_GSP_STUCK_CLOCK_LIMIT) {
+        return 1;
+    }
+    now = dev->ops->now_ms(dev->ops->ctx);
+    if (out_now != NULL) {
+        *out_now = now;
+    }
+    return (now >= deadline_ms);
 }
 
 static uint64_t gsp_virt_to_phys(const nv9x_device_t *dev, const void *lin)
@@ -198,7 +228,7 @@ int nv9x_fwsec_carve_wpr2(nv9x_device_t *dev, uint64_t *out_wpr2_lo,
 
     start_ms = gsp_now_ms(dev);
     deadline_ms = start_ms + (uint64_t)NV9X_WARM_UNLOAD_TIMEOUT_MS;
-    while (iters < NV9X_GSP_MAX_POLL_ITERS) {
+    for (;;) {
         uint32_t lo_reg = gsp_mmio_rd(dev, NV9X_PFB_PRI_MMU_WPR2_ADDR_LO);
         uint32_t hi_reg = gsp_mmio_rd(dev, NV9X_PFB_PRI_MMU_WPR2_ADDR_HI);
         wpr2_lo = NV9X_WPR2_DECODE_ADDR(lo_reg);
@@ -206,15 +236,11 @@ int nv9x_fwsec_carve_wpr2(nv9x_device_t *dev, uint64_t *out_wpr2_lo,
         if (hi_reg != 0u && wpr2_hi > wpr2_lo && wpr2_lo >= NV9X_HIGH_VRAM_OFF) {
             break;
         }
-        if (dev->ops->now_ms != NULL && gsp_now_ms(dev) >= deadline_ms) {
+        if (gsp_poll_timed_out(dev, iters, deadline_ms, NULL)) {
             (void)nv9x_log_write(dev, "FWSEC", "FWSEC-FRTS WPR2 carve timeout");
             return -ETIMEDOUT;
         }
         iters += 1u;
-    }
-    if (wpr2_hi <= wpr2_lo || wpr2_lo < NV9X_HIGH_VRAM_OFF) {
-        (void)nv9x_log_write(dev, "FWSEC", "FWSEC-FRTS failed to lock WPR2");
-        return -EIO;
     }
 
     gsp->wpr2_lo = wpr2_lo;
@@ -254,8 +280,7 @@ static int gsp_cmdq_push_frame(nv9x_device_t *dev, nv9x_gsp_state_t *gsp,
 
     next_head = (gsp->cmdq_head + 1u) % NV9X_GSP_MSGQ_NUM_PAGES;
     while (gsp_mmio_rd(dev, NV9X_PGSP_QUEUE_TAIL(0)) == next_head) {
-        if (iters >= NV9X_GSP_MAX_POLL_ITERS ||
-            (dev->ops->now_ms != NULL && gsp_now_ms(dev) >= deadline_ms)) {
+        if (gsp_poll_timed_out(dev, iters, deadline_ms, NULL)) {
             return -ETIMEDOUT;
         }
         iters += 1u;
@@ -283,15 +308,25 @@ static int gsp_cmdq_push_frame(nv9x_device_t *dev, nv9x_gsp_state_t *gsp,
     elem->checksum = gsp_checksum(elem_buf, padded_len);
 
     memcpy(gsp->cmdq[gsp->cmdq_head], elem_buf, NV9X_GSP_MSGQ_PAGE_SIZE);
+    /* Ensure payload writes complete before publishing the updated queue head doorbell. */
+    NV9X_COMPILER_BARRIER();
     gsp->cmdq_head = next_head;
     gsp_mmio_wr(dev, NV9X_PGSP_QUEUE_HEAD(0), gsp->cmdq_head);
     return 0;
 }
 
-static int gsp_msgq_pop_frame(nv9x_device_t *dev, nv9x_gsp_state_t *gsp,
-                              nv9x_rpc_msg_hdr_t *out_hdr,
-                              uint8_t *out_data, uint32_t out_cap,
-                              uint32_t *out_len, uint64_t deadline_ms)
+static void gsp_msgq_consume_frame(nv9x_device_t *dev, nv9x_gsp_state_t *gsp)
+{
+    /* Ensure all validation and payload reads finish before releasing the slot to GSP. */
+    NV9X_COMPILER_BARRIER();
+    gsp->msgq_tail = (gsp->msgq_tail + 1u) % NV9X_GSP_MSGQ_NUM_PAGES;
+    gsp_mmio_wr(dev, NV9X_PGSP_QUEUE_TAIL(1), gsp->msgq_tail);
+}
+
+static int gsp_msgq_peek_frame(nv9x_device_t *dev, nv9x_gsp_state_t *gsp,
+                               nv9x_rpc_msg_hdr_t *out_hdr,
+                               const uint8_t **out_payload,
+                               uint32_t *out_len, uint64_t deadline_ms)
 {
     uint32_t iters = 0u;
     const uint8_t *page;
@@ -301,8 +336,7 @@ static int gsp_msgq_pop_frame(nv9x_device_t *dev, nv9x_gsp_state_t *gsp,
     uint32_t padded_len;
 
     while (gsp_mmio_rd(dev, NV9X_PGSP_QUEUE_HEAD(1)) == gsp->msgq_tail) {
-        if (iters >= NV9X_GSP_MAX_POLL_ITERS ||
-            (dev->ops->now_ms != NULL && gsp_now_ms(dev) >= deadline_ms)) {
+        if (gsp_poll_timed_out(dev, iters, deadline_ms, NULL)) {
             return -ETIMEDOUT;
         }
         iters += 1u;
@@ -310,18 +344,18 @@ static int gsp_msgq_pop_frame(nv9x_device_t *dev, nv9x_gsp_state_t *gsp,
 
     page = gsp->msgq[gsp->msgq_tail];
     elem = (const nv9x_gsp_msgq_elem_t *)page;
-    gsp->msgq_tail = (gsp->msgq_tail + 1u) % NV9X_GSP_MSGQ_NUM_PAGES;
-    gsp_mmio_wr(dev, NV9X_PGSP_QUEUE_TAIL(1), gsp->msgq_tail);
 
     if (elem->rpc.header_version != NV9X_GSP_RPC_HDR_VERSION ||
         elem->rpc.signature != NV9X_GSP_RPC_SIGNATURE ||
         elem->rpc.length < NV9X_GSP_RPC_MSG_HDR_SIZE) {
         gsp->fault_count += 1u;
+        gsp_msgq_consume_frame(dev, gsp);
         return -EBADMSG;
     }
     payload_len = elem->rpc.length - NV9X_GSP_RPC_MSG_HDR_SIZE;
     if (payload_len > NV9X_GSP_RPC_MAX_CHUNK_DATA) {
         gsp->fault_count += 1u;
+        gsp_msgq_consume_frame(dev, gsp);
         return -EBADMSG;
     }
 
@@ -329,16 +363,14 @@ static int gsp_msgq_pop_frame(nv9x_device_t *dev, nv9x_gsp_state_t *gsp,
     padded_len = (total_len + 3u) & ~3u;
     if (gsp_checksum(page, padded_len) != 0u) {
         gsp->fault_count += 1u;
+        gsp_msgq_consume_frame(dev, gsp);
         return -EBADMSG;
     }
 
     *out_hdr = elem->rpc;
     *out_len = payload_len;
-    if (out_data != NULL && payload_len > 0u) {
-        if (payload_len > out_cap) {
-            return -ENOSPC;
-        }
-        memcpy(out_data, page + sizeof(nv9x_gsp_msgq_elem_t), payload_len);
+    if (out_payload != NULL) {
+        *out_payload = page + sizeof(nv9x_gsp_msgq_elem_t);
     }
     return 0;
 }
@@ -403,75 +435,57 @@ static int gsp_rpc_call_deadline(nv9x_device_t *dev, uint32_t fn,
 
     for (;;) {
         nv9x_rpc_msg_hdr_t hdr;
+        const uint8_t *payload = NULL;
         uint32_t flen = 0u;
-        uint8_t *dst_ptr = NULL;
-        uint32_t dst_cap = 0u;
+
+        rc = gsp_msgq_peek_frame(dev, gsp, &hdr, &payload, &flen, deadline_ms);
+        if (rc != 0) {
+            return rc;
+        }
+
+        if (hdr.function == NV9X_RPC_EV_GSP_POST_NOCAT_RECORD) {
+            gsp->fault_count += 1u;
+            gsp->last_xid = hdr.rpc_result;
+            gsp_msgq_consume_frame(dev, gsp);
+            (void)nv9x_log_write(dev, "GSP", "async Xid/NOCAT event 0x%X",
+                                 hdr.rpc_result);
+            continue;
+        }
+        if (hdr.sequence != seq) {
+            gsp_msgq_consume_frame(dev, gsp);
+            continue;
+        }
 
         if (!got_first) {
-            if (rsp != NULL && cap > 0u) {
-                dst_ptr = (uint8_t *)rsp;
-                dst_cap = cap;
-            }
-            rc = gsp_msgq_pop_frame(dev, gsp, &hdr, dst_ptr, dst_cap,
-                                    &flen, deadline_ms);
-            if (rc == -ENOSPC) {
-                overflow = 1;
-                rc = 0;
-                /* Drain metadata from current tail slot (already popped). */
-                {
-                    uint32_t prev_slot = (gsp->msgq_tail + NV9X_GSP_MSGQ_NUM_PAGES - 1u) %
-                                         NV9X_GSP_MSGQ_NUM_PAGES;
-                    const nv9x_gsp_msgq_elem_t *pe =
-                        (const nv9x_gsp_msgq_elem_t *)gsp->msgq[prev_slot];
-                    hdr = pe->rpc;
-                    flen = pe->rpc.length - NV9X_GSP_RPC_MSG_HDR_SIZE;
-                }
-            }
-            if (rc != 0) {
-                return rc;
-            }
-
-            if (hdr.function == NV9X_RPC_EV_GSP_POST_NOCAT_RECORD) {
-                gsp->fault_count += 1u;
-                gsp->last_xid = hdr.rpc_result;
-                (void)nv9x_log_write(dev, "GSP", "async Xid/NOCAT event 0x%X",
-                                     hdr.rpc_result);
-                continue;
-            }
-            if (hdr.sequence != seq) {
-                continue;
-            }
-
             got_first = 1;
             rpc_result = hdr.rpc_result;
             got_total = flen;
             expected_total = (hdr.spare > flen) ? hdr.spare : flen;
             if (expected_total > cap) {
                 overflow = 1;
+            } else if (flen > 0u && rsp != NULL) {
+                memcpy(rsp, payload, flen);
             }
+            gsp_msgq_consume_frame(dev, gsp);
             if (got_total >= expected_total) {
                 break;
             }
         } else {
             uint32_t cont_off;
-            rc = gsp_msgq_pop_frame(dev, gsp, &hdr, NULL, 0u, &flen, deadline_ms);
-            if (rc != 0) {
-                return rc;
-            }
-            if (hdr.function != NV9X_RPC_FN_CONTINUATION_RECORD ||
-                hdr.sequence != seq) {
+            if (hdr.function != NV9X_RPC_FN_CONTINUATION_RECORD) {
+                gsp_msgq_consume_frame(dev, gsp);
                 continue;
             }
             cont_off = hdr.spare;
             if (!overflow && rsp != NULL &&
                 cont_off <= cap && flen <= (cap - cont_off)) {
-                uint32_t prev_slot = (gsp->msgq_tail + NV9X_GSP_MSGQ_NUM_PAGES - 1u) %
-                                     NV9X_GSP_MSGQ_NUM_PAGES;
-                memcpy(((uint8_t *)rsp) + cont_off,
-                       gsp->msgq[prev_slot] + sizeof(nv9x_gsp_msgq_elem_t), flen);
+                if (flen > 0u) {
+                    memcpy(((uint8_t *)rsp) + cont_off, payload, flen);
+                }
             } else {
                 overflow = 1;
             }
+            gsp_msgq_consume_frame(dev, gsp);
             if (cont_off + flen > got_total) {
                 got_total = cont_off + flen;
             }
@@ -552,6 +566,7 @@ int nv9x_gsp_start_and_handshake(nv9x_device_t *dev)
     nv9x_gsp_sys_info_t sys_info;
     uint32_t static_len;
     uint32_t iters = 0u;
+    int got_init = 0;
     int rc;
 
     if (dev == NULL || dev->gsp == NULL || dev->ops == NULL || dev->bar0_lin == NULL) {
@@ -582,6 +597,7 @@ int nv9x_gsp_start_and_handshake(nv9x_device_t *dev)
     gsp->boot_args.msgq_num_pages = NV9X_GSP_MSGQ_NUM_PAGES;
 
     args_addr = gsp_virt_to_phys(dev, &gsp->boot_args);
+    NV9X_COMPILER_BARRIER();
     gsp_mmio_wr(dev, NV9X_PGSP_FALCON_MAILBOX0, (uint32_t)(args_addr & 0xFFFFFFFFULL));
     gsp_mmio_wr(dev, NV9X_PGSP_FALCON_MAILBOX1, (uint32_t)(args_addr >> 32));
     gsp_mmio_wr(dev, NV9X_PGSP_FALCON_OS, NV9X_GSP_BRANCH_MAJOR);
@@ -589,25 +605,35 @@ int nv9x_gsp_start_and_handshake(nv9x_device_t *dev)
 
     deadline_ms = gsp_now_ms(dev) + (uint64_t)NV9X_GSP_RPC_DEFAULT_TIMEOUT_MS;
     rc = -ETIMEDOUT;
-    while (iters < NV9X_GSP_MAX_POLL_ITERS) {
-        rc = gsp_msgq_pop_frame(dev, gsp, &hdr, NULL, 0u, &flen, deadline_ms);
+    for (;;) {
+        rc = gsp_msgq_peek_frame(dev, gsp, &hdr, NULL, &flen, deadline_ms);
         if (rc != 0) {
             break;
         }
+        gsp_msgq_consume_frame(dev, gsp);
         if (hdr.function == NV9X_RPC_EV_GSP_INIT_DONE) {
+            got_init = 1;
             rc = 0;
             break;
         }
+        if (gsp_poll_timed_out(dev, iters, deadline_ms, NULL)) {
+            rc = -ETIMEDOUT;
+            break;
+        }
         iters += 1u;
+    }
+    if (!got_init && rc == 0) {
+        rc = -ETIMEDOUT;
     }
 
     /* Immediately free 100% of 4 KB PAGEFIXED staging pages on GSP_INIT_DONE or error. */
     nv9x_radix3_free(dev, &gsp->radix3);
     gsp->staging_freed_on_init = 1u;
 
-    if (rc != 0) {
+    if (!got_init || rc != 0) {
+        dev->gsp_ready = 0u;
         (void)nv9x_log_write(dev, "GSP_BOOT", "GSP_INIT_DONE wait failed rc=%d", rc);
-        return rc;
+        return (rc != 0) ? rc : -ETIMEDOUT;
     }
 
     dev->gsp_ready = 1u;
@@ -957,9 +983,8 @@ int nv9x_chan_wait_fence(nv9x_device_t *dev, uint32_t pid, nv9x_fence_req_t *req
             req->signaled = 1u;
             return 0;
         }
-        if (req->timeout_ms == 0u || iters >= NV9X_GSP_MAX_POLL_ITERS ||
-            (dev->ops != NULL && dev->ops->now_ms != NULL &&
-             gsp_now_ms(dev) >= deadline_ms)) {
+        if (req->timeout_ms == 0u ||
+            gsp_poll_timed_out(dev, iters, deadline_ms, NULL)) {
             req->signaled = 0u;
             return -ETIMEDOUT;
         }
@@ -986,43 +1011,133 @@ uint32_t nv9x_chan_pid_cleanup(nv9x_device_t *dev, uint32_t pid)
     return reclaimed;
 }
 
-static void gsp_try_pcie_flr(const nv9x_device_t *dev)
+static int gsp_try_pcie_flr(nv9x_device_t *dev, uint64_t deadline_ms)
 {
+    const nv9x_vxd_ops_t *ops;
     uint32_t status;
     uint8_t ptr;
     uint32_t guard;
+    uint32_t saved_cmd;
+    uint32_t saved_hdr;
+    uint32_t saved_bar0_lo;
+    uint32_t saved_bar0_hi;
+    uint32_t saved_bar1_lo;
+    uint32_t saved_bar1_hi;
+    uint32_t saved_irq;
+    uint32_t devctl;
+    uint32_t iters = 0u;
+    uint64_t flr_start_ms;
+    uint64_t flr_wait_until;
+    uint32_t id_rb;
 
     if (dev->ops == NULL || dev->ops->pci_read32 == NULL ||
         dev->ops->pci_write32 == NULL) {
-        return;
+        return 0;
     }
-    status = dev->ops->pci_read32(dev->ops->ctx, dev->pci_bus, dev->pci_dev,
-                                  dev->pci_fn, NV9X_PCI_REG_COMMAND) >> 16;
+    ops = dev->ops;
+    saved_cmd = ops->pci_read32(ops->ctx, dev->pci_bus, dev->pci_dev,
+                                dev->pci_fn, NV9X_PCI_REG_COMMAND);
+    status = saved_cmd >> 16;
     if ((status & 0x0010u) == 0u) {
-        return; /* No capabilities list */
+        return 0; /* No capabilities list */
     }
-    ptr = (uint8_t)(dev->ops->pci_read32(dev->ops->ctx, dev->pci_bus, dev->pci_dev,
-                                         dev->pci_fn, 0x34u) & 0xFCu);
+    ptr = (uint8_t)(ops->pci_read32(ops->ctx, dev->pci_bus, dev->pci_dev,
+                                    dev->pci_fn, 0x34u) & 0xFCu);
     for (guard = 0u; guard < 16u && ptr >= 0x40u; ++guard) {
-        uint32_t cap = dev->ops->pci_read32(dev->ops->ctx, dev->pci_bus,
-                                            dev->pci_dev, dev->pci_fn, ptr);
+        uint32_t cap = ops->pci_read32(ops->ctx, dev->pci_bus,
+                                       dev->pci_dev, dev->pci_fn, ptr);
         if ((cap & 0xFFu) == 0x10u) { /* PCI Express capability */
-            uint32_t devcap = dev->ops->pci_read32(dev->ops->ctx, dev->pci_bus,
-                                                   dev->pci_dev, dev->pci_fn,
-                                                   (uint16_t)(ptr + 0x04u));
-            if ((devcap & (1u << 28)) != 0u) {
-                uint32_t devctl = dev->ops->pci_read32(dev->ops->ctx, dev->pci_bus,
-                                                       dev->pci_dev, dev->pci_fn,
-                                                       (uint16_t)(ptr + 0x08u));
-                dev->ops->pci_write32(dev->ops->ctx, dev->pci_bus,
-                                      dev->pci_dev, dev->pci_fn,
-                                      (uint16_t)(ptr + 0x08u),
-                                      devctl | (1u << 15));
+            uint32_t devcap = ops->pci_read32(ops->ctx, dev->pci_bus,
+                                              dev->pci_dev, dev->pci_fn,
+                                              (uint16_t)(ptr + 0x04u));
+            if ((devcap & (1u << 28)) == 0u) {
+                return 0;
             }
-            return;
+
+            /* Save PCI config space before initiating FLR. */
+            saved_hdr = ops->pci_read32(ops->ctx, dev->pci_bus, dev->pci_dev,
+                                        dev->pci_fn, NV9X_PCI_REG_HEADER_TYPE);
+            saved_bar0_lo = ops->pci_read32(ops->ctx, dev->pci_bus, dev->pci_dev,
+                                            dev->pci_fn, NV9X_PCI_REG_BAR0);
+            saved_bar0_hi = ops->pci_read32(ops->ctx, dev->pci_bus, dev->pci_dev,
+                                            dev->pci_fn, NV9X_PCI_REG_BAR0 + 4u);
+            saved_bar1_lo = ops->pci_read32(ops->ctx, dev->pci_bus, dev->pci_dev,
+                                            dev->pci_fn, NV9X_PCI_REG_BAR0 + 8u);
+            saved_bar1_hi = ops->pci_read32(ops->ctx, dev->pci_bus, dev->pci_dev,
+                                            dev->pci_fn, NV9X_PCI_REG_BAR0 + 12u);
+            saved_irq = ops->pci_read32(ops->ctx, dev->pci_bus, dev->pci_dev,
+                                        dev->pci_fn, NV9X_PCI_REG_IRQ_LINE);
+            devctl = ops->pci_read32(ops->ctx, dev->pci_bus, dev->pci_dev,
+                                     dev->pci_fn, (uint16_t)(ptr + 0x08u));
+
+            /* Trigger DEVCTL.FLR (bit 15). */
+            ops->pci_write32(ops->ctx, dev->pci_bus, dev->pci_dev, dev->pci_fn,
+                             (uint16_t)(ptr + 0x08u), devctl | (1u << 15));
+
+            /* Bounded post-FLR settle wait (>= 100 ms, clamped by total watchdog). */
+            flr_start_ms = gsp_now_ms(dev);
+            flr_wait_until = flr_start_ms + (uint64_t)NV9X_PCIE_FLR_WAIT_MS;
+            if (flr_wait_until > deadline_ms) {
+                flr_wait_until = deadline_ms;
+            }
+            if (ops->now_ms != NULL) {
+                while (iters < NV9X_GSP_STUCK_CLOCK_LIMIT) {
+                    uint64_t now = ops->now_ms(ops->ctx);
+                    if (now >= flr_wait_until) {
+                        break;
+                    }
+                    iters += 1u;
+                }
+            } else {
+                for (iters = 0u; iters < NV9X_PCIE_FLR_WAIT_MS; ++iters) {
+                    NV9X_COMPILER_BARRIER();
+                }
+            }
+
+            /* Wait until config space responds with something other than 0xFFFFFFFF. */
+            iters = 0u;
+            for (;;) {
+                id_rb = ops->pci_read32(ops->ctx, dev->pci_bus, dev->pci_dev,
+                                        dev->pci_fn, NV9X_PCI_REG_VENDOR_ID);
+                if (id_rb != 0xFFFFFFFFu) {
+                    break;
+                }
+                if (gsp_poll_timed_out(dev, iters, deadline_ms, NULL)) {
+                    (void)nv9x_log_write(dev, "EXIT",
+                                         "PCIe FLR timeout waiting for config space");
+                    return -ETIMEDOUT;
+                }
+                iters += 1u;
+            }
+
+            /* Restore saved PCI config space (Command last). */
+            ops->pci_write32(ops->ctx, dev->pci_bus, dev->pci_dev, dev->pci_fn,
+                             NV9X_PCI_REG_HEADER_TYPE, saved_hdr);
+            ops->pci_write32(ops->ctx, dev->pci_bus, dev->pci_dev, dev->pci_fn,
+                             NV9X_PCI_REG_BAR0, saved_bar0_lo);
+            ops->pci_write32(ops->ctx, dev->pci_bus, dev->pci_dev, dev->pci_fn,
+                             NV9X_PCI_REG_BAR0 + 4u, saved_bar0_hi);
+            ops->pci_write32(ops->ctx, dev->pci_bus, dev->pci_dev, dev->pci_fn,
+                             NV9X_PCI_REG_BAR0 + 8u, saved_bar1_lo);
+            ops->pci_write32(ops->ctx, dev->pci_bus, dev->pci_dev, dev->pci_fn,
+                             NV9X_PCI_REG_BAR0 + 12u, saved_bar1_hi);
+            ops->pci_write32(ops->ctx, dev->pci_bus, dev->pci_dev, dev->pci_fn,
+                             NV9X_PCI_REG_IRQ_LINE, saved_irq);
+            ops->pci_write32(ops->ctx, dev->pci_bus, dev->pci_dev, dev->pci_fn,
+                             NV9X_PCI_REG_COMMAND, saved_cmd & 0xFFFFu);
+
+            id_rb = ops->pci_read32(ops->ctx, dev->pci_bus, dev->pci_dev,
+                                    dev->pci_fn, NV9X_PCI_REG_VENDOR_ID);
+            if (id_rb == 0xFFFFFFFFu) {
+                (void)nv9x_log_write(dev, "EXIT",
+                                     "PCIe FLR config restore readback failed (0xFFFFFFFF)");
+                return -EIO;
+            }
+            return 0;
         }
         ptr = (uint8_t)((cap >> 8) & 0xFCu);
     }
+    return 0;
 }
 
 static void gsp_restore_vga_text03(const nv9x_device_t *dev)
@@ -1057,9 +1172,11 @@ int nv9x_gsp_warm_unload(nv9x_device_t *dev, uint32_t timeout_ms)
     nv9x_gsp_state_t *gsp;
     uint64_t start_ms;
     uint64_t deadline_ms;
+    uint64_t now_ms = 0ULL;
     uint64_t elapsed_ms;
     uint32_t iters = 0u;
     int unlocked = 0;
+    int flr_rc;
 
     if (dev == NULL || dev->ops == NULL) {
         return -EINVAL;
@@ -1094,23 +1211,18 @@ int nv9x_gsp_warm_unload(nv9x_device_t *dev, uint32_t timeout_ms)
     gsp_mmio_wr(dev, NV9X_PSEC_FALCON_CPUCTL, NV9X_PFALCON_CPUCTL_STARTCPU);
 
     /* Step 3: Poll WPR2 unlock strictly within watchdog deadline (no log calls inside loop). */
-    while (iters < NV9X_GSP_MAX_POLL_ITERS) {
+    for (;;) {
         uint32_t lo_reg = gsp_mmio_rd(dev, NV9X_PFB_PRI_MMU_WPR2_ADDR_LO);
         uint32_t hi_reg = gsp_mmio_rd(dev, NV9X_PFB_PRI_MMU_WPR2_ADDR_HI);
         uint64_t lo_addr = NV9X_WPR2_DECODE_ADDR(lo_reg);
         uint64_t hi_addr = NV9X_WPR2_DECODE_ADDR(hi_reg);
-        uint64_t now;
 
         if (hi_reg == 0u || hi_addr <= lo_addr) {
             unlocked = 1;
             break;
         }
-        if (dev->ops->now_ms == NULL) {
-            break;
-        }
-        now = gsp_now_ms(dev);
-        if (now >= deadline_ms) {
-            elapsed_ms = now - start_ms;
+        if (gsp_poll_timed_out(dev, iters, deadline_ms, &now_ms)) {
+            elapsed_ms = (dev->ops->now_ms != NULL) ? (now_ms - start_ms) : 0ULL;
             dev->gsp_ready = 0u;
             nv9x_radix3_free(dev, &gsp->radix3);
             (void)nv9x_log_write(dev, "EXIT",
@@ -1131,7 +1243,16 @@ int nv9x_gsp_warm_unload(nv9x_device_t *dev, uint32_t timeout_ms)
         return -ETIMEDOUT;
     }
 
-    gsp_try_pcie_flr(dev);
+    flr_rc = gsp_try_pcie_flr(dev, deadline_ms);
+    if (flr_rc != 0) {
+        dev->gsp_ready = 0u;
+        dev->wpr2_lo = 0ULL;
+        gsp->wpr2_lo = 0ULL;
+        gsp->wpr2_hi = 0ULL;
+        gsp->wpr2_unlocked = 1u;
+        nv9x_radix3_free(dev, &gsp->radix3);
+        return flr_rc;
+    }
     gsp_restore_vga_text03(dev);
 
     dev->gsp_ready = 0u;

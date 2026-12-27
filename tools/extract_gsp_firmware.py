@@ -173,15 +173,20 @@ def main(argv: Optional[list] = None) -> int:
 
     fw_source, fw_data = entries["GSPGA10X.BIN"]
     fw_version = parse_elf_fwversion(fw_data)
-    if fw_version is not None:
-        major = parse_major(fw_version)
-        if major is None or major != args.branch:
-            print(
-                f"error: firmware branch mismatch in {fw_source}: "
-                f"got {fw_version}, expected branch {args.branch}",
-                file=sys.stderr,
-            )
-            return 3
+    if fw_version is None:
+        print(
+            f"error: missing or unparseable .fwversion section in {fw_source}",
+            file=sys.stderr,
+        )
+        return 3
+    major = parse_major(fw_version)
+    if major is None or major != args.branch:
+        print(
+            f"error: firmware branch mismatch in {fw_source}: "
+            f"got {fw_version}, expected branch {args.branch}",
+            file=sys.stderr,
+        )
+        return 3
 
     manifest_files: Dict[str, Dict[str, object]] = {}
     for target_name in sorted(entries.keys()):

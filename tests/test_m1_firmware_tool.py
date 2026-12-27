@@ -170,6 +170,58 @@ class TestExtractGspFirmwareTool(unittest.TestCase):
             self.assertIn("branch mismatch", proc.stderr.lower())
             self.assertFalse(os.path.exists(os.path.join(out_dir, "GSPGA10X.BIN")))
 
+    def test_rejects_missing_fwversion_section(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            # Build minimal ELF64 without .fwversion section.
+            shstrtab = b"\x00.shstrtab\x00.fwsignature_ga10x\x00.fwimage\x00"
+            sig_bytes = bytes((0xA5 ^ ((i * 7) & 0xFF)) for i in range(128))
+            payload = b"\x66" * 4096
+            shstr_off = 64
+            sig_off = (shstr_off + len(shstrtab) + 15) & ~15
+            img_off = (sig_off + len(sig_bytes) + 15) & ~15
+            shoff = (img_off + len(payload) + 15) & ~15
+            buf = bytearray(shoff + 4 * 64)
+            buf[0:7] = b"\x7fELF\x02\x01\x01"
+            struct.pack_into("<HHI", buf, 0x10, 2, 243, 1)
+            struct.pack_into("<Q", buf, 0x28, shoff)
+            struct.pack_into("<H", buf, 0x34, 64)
+            struct.pack_into("<HHH", buf, 0x3A, 64, 4, 1)
+            buf[shstr_off : shstr_off + len(shstrtab)] = shstrtab
+            buf[sig_off : sig_off + len(sig_bytes)] = sig_bytes
+            buf[img_off : img_off + len(payload)] = payload
+            for idx, (noff, sht, off, sz) in enumerate([
+                (0, 0, 0, 0),
+                (1, 3, shstr_off, len(shstrtab)),
+                (11, 1, sig_off, len(sig_bytes)),
+                (30, 1, img_off, len(payload)),
+            ]):
+                base = shoff + idx * 64
+                struct.pack_into("<II", buf, base, noff, sht)
+                struct.pack_into("<QQ", buf, base + 0x18, off, sz)
+
+            archive = os.path.join(tmp, "nvidia-nover.tar.gz")
+            out_dir = os.path.join(tmp, "staged")
+            create_tar_archive(archive, {"gsp_ga10x.bin": bytes(buf)})
+
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    TOOL_PATH,
+                    "--archive",
+                    archive,
+                    "--output-dir",
+                    out_dir,
+                    "--branch",
+                    "570",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 3)
+            self.assertIn(".fwversion", proc.stderr.lower())
+            self.assertFalse(os.path.exists(out_dir))
+
 
 if __name__ == "__main__":
     unittest.main()
