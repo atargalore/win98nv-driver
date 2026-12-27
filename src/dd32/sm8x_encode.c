@@ -848,11 +848,12 @@ static void sm8x_emit_mufu(sm8x_emit_buf_t *eb, uint32_t dst, uint32_t src,
     sm8x_insn_set_bits(&insn, 16u, 8u, (uint64_t)dst);
     sm8x_insn_set_bits(&insn, 32u, 8u, (uint64_t)src);
     sm8x_insn_set_bits(&insn, 74u, 4u, (uint64_t)subop);
-    if (sat != 0u) {
-        sm8x_insn_set_bits(&insn, 77u, 1u, 1u);
-    }
     sm8x_emit_alu(eb, insn, 0u);
     eb->pending_tex_barrier = 1u;
+    if (sat != 0u) {
+        /* Real SM86/SM89 MUFU lacks inline SAT; bit 77 belongs to subop[3]. */
+        sm8x_emit_mov_reg(eb, dst, dst, 0u, 1u);
+    }
 }
 
 static void sm8x_emit_fsetp_imm(sm8x_emit_buf_t *eb, uint32_t src_a,

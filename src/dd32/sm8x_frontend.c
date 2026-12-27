@@ -650,6 +650,20 @@ static void ff_emit_vs(ir_builder_t *b, const nv9x_d3d_ff_key_t *key)
         }
     }
 
+    if (!(key->lighting_enable != 0u && key->num_active_lights > 0u) &&
+        key->specular_enable != 0u) {
+        if ((key->fvf & NV9X_FF_FVF_SPECULAR) != 0u) {
+            for (c = 0u; c < 3u; ++c) {
+                ir_emit_attr_ld(b, (uint16_t)(spec + c), 5u, (uint8_t)c);
+            }
+        } else {
+            for (c = 0u; c < 3u; ++c) {
+                ir_emit_1(b, (uint8_t)SM8X_IR_MOV, (uint16_t)(spec + c),
+                          op_imm(0.0f), 0u);
+            }
+        }
+    }
+
     for (c = 0u; c < 3u; ++c) {
         ir_emit_attr_st(b, 1u, (uint8_t)c, op_vreg((uint16_t)(diff + c)));
     }
@@ -1035,7 +1049,7 @@ static int dx8_validate_reg(const dx8_state_t *st, uint32_t tok, int is_dst)
         case DX8_SPR_INPUT:
             return (!is_dst && rnum < 16u) ? 0 : -ENOTSUP;
         case DX8_SPR_CONST:
-            return (rnum < 96u) ? 0 : -ENOTSUP;
+            return (!is_dst && rnum < 96u) ? 0 : -ENOTSUP;
         case DX8_SPR_ADDR_OR_TEX:
             return (is_dst && rnum == 0u) ? 0 : -ENOTSUP;
         case DX8_SPR_RASTOUT:
@@ -1054,7 +1068,7 @@ static int dx8_validate_reg(const dx8_state_t *st, uint32_t tok, int is_dst)
         case DX8_SPR_INPUT:
             return (!is_dst && rnum < 2u) ? 0 : -ENOTSUP;
         case DX8_SPR_CONST:
-            return (rnum < 8u) ? 0 : -ENOTSUP;
+            return (!is_dst && rnum < 8u) ? 0 : -ENOTSUP;
         case DX8_SPR_ADDR_OR_TEX:
             return (rnum < 6u) ? 0 : -ENOTSUP;
         default:
@@ -1364,7 +1378,7 @@ static int dx8_compile_common(const uint32_t *tokens, uint32_t count,
         if (opc == DX8_SIO_COMMENT) {
             uint32_t clen = (op_tok >> 16) & 0x7FFFu;
             if (clen > (count - pos)) {
-                rc = -EINVAL;
+                rc = -ENOTSUP;
                 goto fail;
             }
             pos += clen;
@@ -1377,7 +1391,7 @@ static int dx8_compile_common(const uint32_t *tokens, uint32_t count,
             goto fail;
         }
         if (nops > (count - pos)) {
-            rc = -EINVAL;
+            rc = -ENOTSUP;
             goto fail;
         }
         if (opc == DX8_SIO_NOP) {
@@ -1627,15 +1641,27 @@ static int dx8_compile_common(const uint32_t *tokens, uint32_t count,
             break;
 
         case DX8_SIO_TEXCOORD: {
+            uint32_t rtype = (dst_tok >> 28) & 0x7u;
             uint32_t dnum = dst_tok & 0x7FFu;
             if (is_ps == 0u) {
                 rc = -ENOTSUP;
                 goto fail;
             }
             if (minor >= 4u) {
-                uint32_t snum = tokens[pos + 1u] & 0x7FFu;
+                uint32_t src_tok = tokens[pos + 1u];
+                uint32_t stype = (src_tok >> 28) & 0x7u;
+                uint32_t snum = src_tok & 0x7FFu;
+                if (rtype != DX8_SPR_TEMP || dnum >= 6u ||
+                    stype != DX8_SPR_ADDR_OR_TEX || snum >= 6u) {
+                    rc = -ENOTSUP;
+                    goto fail;
+                }
                 ir_emit_texcoord(&b, st->r_vreg[dnum], (uint8_t)wmask, (uint8_t)snum);
             } else {
+                if (rtype != DX8_SPR_ADDR_OR_TEX || dnum >= 6u) {
+                    rc = -ENOTSUP;
+                    goto fail;
+                }
                 ir_emit_texcoord(&b, st->t_vreg[dnum], 0xFu, (uint8_t)dnum);
                 st->t_loaded[dnum] = 1u;
             }
@@ -1643,16 +1669,27 @@ static int dx8_compile_common(const uint32_t *tokens, uint32_t count,
         }
 
         case DX8_SIO_TEX: {
+            uint32_t rtype = (dst_tok >> 28) & 0x7u;
             uint32_t dnum = dst_tok & 0x7FFu;
             if (is_ps == 0u) {
                 rc = -ENOTSUP;
                 goto fail;
             }
             if (minor >= 4u) {
-                sm8x_ir_opnd_t u = dx8_read_src_comp(st, tokens[pos + 1u], 0u, 0u);
-                sm8x_ir_opnd_t v = dx8_read_src_comp(st, tokens[pos + 1u], 1u, 1u);
+                sm8x_ir_opnd_t u;
+                sm8x_ir_opnd_t v;
+                if (rtype != DX8_SPR_TEMP || dnum >= 6u) {
+                    rc = -ENOTSUP;
+                    goto fail;
+                }
+                u = dx8_read_src_comp(st, tokens[pos + 1u], 0u, 0u);
+                v = dx8_read_src_comp(st, tokens[pos + 1u], 1u, 1u);
                 ir_emit_tex(&b, st->r_vreg[dnum], 0xFu, (uint8_t)dnum, u, v);
             } else {
+                if (rtype != DX8_SPR_ADDR_OR_TEX || dnum >= 6u) {
+                    rc = -ENOTSUP;
+                    goto fail;
+                }
                 dx8_ensure_tex_reg(st, dnum);
                 ir_emit_tex(&b, st->t_vreg[dnum], 0xFu, (uint8_t)dnum,
                             op_vreg(st->t_vreg[dnum]),
@@ -1664,11 +1701,23 @@ static int dx8_compile_common(const uint32_t *tokens, uint32_t count,
         case DX8_SIO_TEXBEM:
         case DX8_SIO_TEXBEML:
         case DX8_SIO_BEM: {
+            uint32_t rtype = (dst_tok >> 28) & 0x7u;
             uint32_t dnum = dst_tok & 0x7FFu;
             sm8x_ir_opnd_t duv;
             if (is_ps == 0u) {
                 rc = -ENOTSUP;
                 goto fail;
+            }
+            if (opc == DX8_SIO_BEM) {
+                if (minor < 4u || rtype != DX8_SPR_TEMP || dnum >= 6u) {
+                    rc = -ENOTSUP;
+                    goto fail;
+                }
+            } else {
+                if (rtype != DX8_SPR_ADDR_OR_TEX || dnum >= 6u) {
+                    rc = -ENOTSUP;
+                    goto fail;
+                }
             }
             dx8_ensure_tex_reg(st, dnum);
             duv = dx8_read_src_comp(st, tokens[pos + 1u], 0u, 0u);
@@ -1689,9 +1738,21 @@ static int dx8_compile_common(const uint32_t *tokens, uint32_t count,
                 rc = -ENOTSUP;
                 goto fail;
             }
-            if (rtype == DX8_SPR_TEMP) {
-                base = st->r_vreg[rnum];
+            if (minor >= 4u) {
+                if (rtype == DX8_SPR_TEMP && rnum < 6u) {
+                    base = st->r_vreg[rnum];
+                } else if (rtype == DX8_SPR_ADDR_OR_TEX && rnum < 6u) {
+                    dx8_ensure_tex_reg(st, rnum);
+                    base = st->t_vreg[rnum];
+                } else {
+                    rc = -ENOTSUP;
+                    goto fail;
+                }
             } else {
+                if (rtype != DX8_SPR_ADDR_OR_TEX || rnum >= 6u) {
+                    rc = -ENOTSUP;
+                    goto fail;
+                }
                 dx8_ensure_tex_reg(st, rnum);
                 base = st->t_vreg[rnum];
             }
@@ -1714,7 +1775,7 @@ static int dx8_compile_common(const uint32_t *tokens, uint32_t count,
         goto fail;
     }
     if (seen_end == 0) {
-        rc = -EINVAL;
+        rc = -ENOTSUP;
         goto fail;
     }
 

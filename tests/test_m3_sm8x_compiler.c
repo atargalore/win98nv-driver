@@ -914,6 +914,291 @@ static void test_spill_to_local_mem_and_tex_spill_safe(void)
     free(prog);
 }
 
+static void test_mufu_sat_preserves_subop(void)
+{
+    static const uint8_t ops[4] = {
+        SM8X_IR_RCP, SM8X_IR_RSQ, SM8X_IR_EXPP, SM8X_IR_LOGP
+    };
+    static const uint32_t expected_subops[4] = { 4u, 5u, 0u, 1u };
+    sm8x_ir_prog_t *prog;
+    nv9x_shader_bin_t bin;
+    uint32_t k;
+    uint32_t i;
+    uint32_t mufu_seen = 0u;
+
+    prog = (sm8x_ir_prog_t *)calloc(1u, sizeof(*prog));
+    assert(prog != NULL);
+    memset(&bin, 0, sizeof(bin));
+
+    prog->stage = NV9X_SHADER_STAGE_PS;
+    prog->next_vreg = 5u;
+
+    {
+        sm8x_ir_insn_t *ld = &prog->insns[prog->insn_count++];
+        ld->op = (uint8_t)SM8X_IR_ATTR_LD;
+        ld->dst_mask = 0x1u;
+        ld->dst_vreg = 0u;
+        ld->aux = 1u;
+        ld->aux_comp = 0u;
+    }
+    for (k = 0u; k < 4u; ++k) {
+        sm8x_ir_insn_t *ins = &prog->insns[prog->insn_count++];
+        sm8x_ir_insn_t *st;
+        ins->op = ops[k];
+        ins->dst_mask = 0x1u;
+        ins->sat = 1u;
+        ins->dst_vreg = (uint16_t)(1u + k);
+        ins->src[0].kind = (uint8_t)SM8X_OP_VREG;
+        ins->src[0].index = 0u;
+
+        st = &prog->insns[prog->insn_count++];
+        st->op = (uint8_t)SM8X_IR_ATTR_ST;
+        st->dst_mask = 0x1u;
+        st->aux = 0u;
+        st->aux_comp = (uint8_t)k;
+        st->src[0].kind = (uint8_t)SM8X_OP_VREG;
+        st->src[0].index = (uint16_t)(1u + k);
+    }
+    prog->insns[prog->insn_count++].op = (uint8_t)SM8X_IR_EXIT;
+
+    assert(sm8x_ir_encode(prog, NV9X_SM_ARCH_GA102, &bin) == 0);
+    assert_valid_binary(&bin, NV9X_SM_ARCH_GA102, NV9X_SHADER_STAGE_PS, NV9X_SPH_TYPE_2);
+
+    for (i = 0u; i < bin.insn_count; ++i) {
+        const uint8_t *p = bin.bytes + NV9X_SM8X_SPH_BYTES + i * 16u;
+        sm8x_insn128_t insn;
+        insn.lo = read_le64(p);
+        insn.hi = read_le64(p + 8u);
+        if (sm8x_insn_get_bits(&insn, 0u, 12u) == 0x308u) { /* MUFU */
+            uint32_t subop = (uint32_t)sm8x_insn_get_bits(&insn, 74u, 4u);
+            uint32_t dst = (uint32_t)sm8x_insn_get_bits(&insn, 16u, 8u);
+            const uint8_t *pn;
+            sm8x_insn128_t next;
+            uint32_t next_ctrl;
+
+            assert(mufu_seen < 4u);
+            assert(subop == expected_subops[mufu_seen]);
+            assert((i + 1u) < bin.insn_count);
+
+            /* Trailing FADD.SAT must wait on barrier 0 and clamp the same dst. */
+            pn = bin.bytes + NV9X_SM8X_SPH_BYTES + (i + 1u) * 16u;
+            next.lo = read_le64(pn);
+            next.hi = read_le64(pn + 8u);
+            assert(sm8x_insn_get_bits(&next, 0u, 12u) == 0x221u);
+            assert(sm8x_insn_get_bits(&next, 16u, 8u) == dst);
+            assert(sm8x_insn_get_bits(&next, 24u, 8u) == dst);
+            assert(sm8x_insn_get_bits(&next, 77u, 1u) == 1u);
+            next_ctrl = (uint32_t)(next.hi >> 41);
+            assert(((next_ctrl >> 11) & 0x3Fu) == 0x01u);
+
+            ++mufu_seen;
+        }
+    }
+    assert(mufu_seen == 4u);
+
+    sm8x_bin_free(&bin);
+    free(prog);
+}
+
+static void test_dx8_const_write_ps_tex_and_truncation(void)
+{
+    nv9x_shader_bin_t tmp;
+    uint32_t vs_c0_dst[5];
+    uint32_t ps_c7_dst[5];
+    uint32_t ps11_tex_c6[3];
+    uint32_t ps11_tex_r0[3];
+    uint32_t ps11_texcrd_r0[3];
+    uint32_t ps11_texbem_r0[4];
+    uint32_t ps11_texkill_r0[3];
+    uint32_t ps14_texld_c0[4];
+    uint32_t ps14_texld_t0[4];
+    uint32_t ps14_texcrd_c0[4];
+    uint32_t ps14_texcrd_bad_src_r[4];
+    uint32_t ps14_texcrd_bad_src_c[4];
+    uint32_t vs_no_end[4];
+    uint32_t ps_no_end[4];
+    uint32_t vs_short_op[3];
+    uint32_t ps_short_op[4];
+    uint32_t vs_bad_comment[3];
+    uint32_t ps_bad_comment[3];
+
+    memset(&tmp, 0, sizeof(tmp));
+
+    /* Constant register writes must fail with -ENOTSUP. */
+    vs_c0_dst[0] = D3DVS_VER(1u, 1u);
+    vs_c0_dst[1] = D3DSIO_MOV;
+    vs_c0_dst[2] = enc_dst(D3DSPR_CONST, 0u, 0xFu, 0u, 0u);
+    vs_c0_dst[3] = enc_src(D3DSPR_INPUT, 0u, SWZ_XYZW, D3DSRCMOD_NONE, 0u);
+    vs_c0_dst[4] = D3DSIO_END;
+    assert(sm8x_compile_d3d_vs_bytecode(vs_c0_dst, 5u, NV9X_SM_ARCH_GA102, &tmp) == -ENOTSUP);
+
+    ps_c7_dst[0] = D3DPS_VER(1u, 4u);
+    ps_c7_dst[1] = D3DSIO_MOV;
+    ps_c7_dst[2] = enc_dst(D3DSPR_CONST, 7u, 0xFu, 0u, 0u);
+    ps_c7_dst[3] = enc_src(D3DSPR_INPUT, 0u, SWZ_XYZW, D3DSRCMOD_NONE, 0u);
+    ps_c7_dst[4] = D3DSIO_END;
+    assert(sm8x_compile_d3d_ps_bytecode(ps_c7_dst, 5u, NV9X_SM_ARCH_GA102, &tmp) == -ENOTSUP);
+
+    /* ps.1.1-1.3 texture ops must accept only t0..t5 (DX8_SPR_ADDR_OR_TEX). */
+    ps11_tex_c6[0] = D3DPS_VER(1u, 1u);
+    ps11_tex_c6[1] = D3DSIO_TEX;
+    ps11_tex_c6[2] = enc_dst(D3DSPR_CONST, 6u, 0xFu, 0u, 0u);
+    assert(sm8x_compile_d3d_ps_bytecode(ps11_tex_c6, 3u, NV9X_SM_ARCH_GA102, &tmp) == -ENOTSUP);
+
+    ps11_tex_r0[0] = D3DPS_VER(1u, 1u);
+    ps11_tex_r0[1] = D3DSIO_TEX;
+    ps11_tex_r0[2] = enc_dst(D3DSPR_TEMP, 0u, 0xFu, 0u, 0u);
+    assert(sm8x_compile_d3d_ps_bytecode(ps11_tex_r0, 3u, NV9X_SM_ARCH_GA102, &tmp) == -ENOTSUP);
+
+    ps11_texcrd_r0[0] = D3DPS_VER(1u, 1u);
+    ps11_texcrd_r0[1] = D3DSIO_TEXCOORD;
+    ps11_texcrd_r0[2] = enc_dst(D3DSPR_TEMP, 0u, 0xFu, 0u, 0u);
+    assert(sm8x_compile_d3d_ps_bytecode(ps11_texcrd_r0, 3u, NV9X_SM_ARCH_GA102, &tmp) == -ENOTSUP);
+
+    ps11_texbem_r0[0] = D3DPS_VER(1u, 1u);
+    ps11_texbem_r0[1] = D3DSIO_TEXBEM;
+    ps11_texbem_r0[2] = enc_dst(D3DSPR_TEMP, 0u, 0xFu, 0u, 0u);
+    ps11_texbem_r0[3] = enc_src(D3DSPR_ADDR, 0u, SWZ_XYZW, D3DSRCMOD_NONE, 0u);
+    assert(sm8x_compile_d3d_ps_bytecode(ps11_texbem_r0, 4u, NV9X_SM_ARCH_GA102, &tmp) == -ENOTSUP);
+
+    ps11_texkill_r0[0] = D3DPS_VER(1u, 1u);
+    ps11_texkill_r0[1] = D3DSIO_TEXKILL;
+    ps11_texkill_r0[2] = enc_dst(D3DSPR_TEMP, 0u, 0x7u, 0u, 0u);
+    assert(sm8x_compile_d3d_ps_bytecode(ps11_texkill_r0, 3u, NV9X_SM_ARCH_GA102, &tmp) == -ENOTSUP);
+
+    /* ps.1.4 texld/texcrd require temp dst (and texcrd requires t0..t5 src). */
+    ps14_texld_c0[0] = D3DPS_VER(1u, 4u);
+    ps14_texld_c0[1] = D3DSIO_TEX;
+    ps14_texld_c0[2] = enc_dst(D3DSPR_CONST, 0u, 0xFu, 0u, 0u);
+    ps14_texld_c0[3] = enc_src(D3DSPR_ADDR, 0u, SWZ_XYZW, D3DSRCMOD_NONE, 0u);
+    assert(sm8x_compile_d3d_ps_bytecode(ps14_texld_c0, 4u, NV9X_SM_ARCH_GA102, &tmp) == -ENOTSUP);
+
+    ps14_texld_t0[0] = D3DPS_VER(1u, 4u);
+    ps14_texld_t0[1] = D3DSIO_TEX;
+    ps14_texld_t0[2] = enc_dst(D3DSPR_ADDR, 0u, 0xFu, 0u, 0u);
+    ps14_texld_t0[3] = enc_src(D3DSPR_ADDR, 1u, SWZ_XYZW, D3DSRCMOD_NONE, 0u);
+    assert(sm8x_compile_d3d_ps_bytecode(ps14_texld_t0, 4u, NV9X_SM_ARCH_GA102, &tmp) == -ENOTSUP);
+
+    ps14_texcrd_c0[0] = D3DPS_VER(1u, 4u);
+    ps14_texcrd_c0[1] = D3DSIO_TEXCOORD;
+    ps14_texcrd_c0[2] = enc_dst(D3DSPR_CONST, 0u, 0x7u, 0u, 0u);
+    ps14_texcrd_c0[3] = enc_src(D3DSPR_ADDR, 0u, SWZ_XYZW, D3DSRCMOD_NONE, 0u);
+    assert(sm8x_compile_d3d_ps_bytecode(ps14_texcrd_c0, 4u, NV9X_SM_ARCH_GA102, &tmp) == -ENOTSUP);
+
+    ps14_texcrd_bad_src_r[0] = D3DPS_VER(1u, 4u);
+    ps14_texcrd_bad_src_r[1] = D3DSIO_TEXCOORD;
+    ps14_texcrd_bad_src_r[2] = enc_dst(D3DSPR_TEMP, 0u, 0x7u, 0u, 0u);
+    ps14_texcrd_bad_src_r[3] = enc_src(D3DSPR_TEMP, 1u, SWZ_XYZW, D3DSRCMOD_NONE, 0u);
+    assert(sm8x_compile_d3d_ps_bytecode(ps14_texcrd_bad_src_r, 4u, NV9X_SM_ARCH_GA102, &tmp) == -ENOTSUP);
+
+    ps14_texcrd_bad_src_c[0] = D3DPS_VER(1u, 4u);
+    ps14_texcrd_bad_src_c[1] = D3DSIO_TEXCOORD;
+    ps14_texcrd_bad_src_c[2] = enc_dst(D3DSPR_TEMP, 0u, 0x7u, 0u, 0u);
+    ps14_texcrd_bad_src_c[3] = enc_src(D3DSPR_CONST, 0u, SWZ_XYZW, D3DSRCMOD_NONE, 0u);
+    assert(sm8x_compile_d3d_ps_bytecode(ps14_texcrd_bad_src_c, 4u, NV9X_SM_ARCH_GA102, &tmp) == -ENOTSUP);
+
+    /* Truncated DX8 streams (missing END, short operand, overflowing COMMENT). */
+    vs_no_end[0] = D3DVS_VER(1u, 1u);
+    vs_no_end[1] = D3DSIO_MOV;
+    vs_no_end[2] = enc_dst(D3DSPR_RASTOUT, 0u, 0xFu, 0u, 0u);
+    vs_no_end[3] = enc_src(D3DSPR_INPUT, 0u, SWZ_XYZW, D3DSRCMOD_NONE, 0u);
+    assert(sm8x_compile_d3d_vs_bytecode(vs_no_end, 4u, NV9X_SM_ARCH_GA102, &tmp) == -ENOTSUP);
+
+    ps_no_end[0] = D3DPS_VER(1u, 4u);
+    ps_no_end[1] = D3DSIO_MOV;
+    ps_no_end[2] = enc_dst(D3DSPR_TEMP, 0u, 0xFu, 0u, 0u);
+    ps_no_end[3] = enc_src(D3DSPR_INPUT, 0u, SWZ_XYZW, D3DSRCMOD_NONE, 0u);
+    assert(sm8x_compile_d3d_ps_bytecode(ps_no_end, 4u, NV9X_SM_ARCH_GA102, &tmp) == -ENOTSUP);
+
+    vs_short_op[0] = D3DVS_VER(1u, 1u);
+    vs_short_op[1] = D3DSIO_MOV;
+    vs_short_op[2] = enc_dst(D3DSPR_RASTOUT, 0u, 0xFu, 0u, 0u);
+    assert(sm8x_compile_d3d_vs_bytecode(vs_short_op, 3u, NV9X_SM_ARCH_GA102, &tmp) == -ENOTSUP);
+
+    ps_short_op[0] = D3DPS_VER(1u, 4u);
+    ps_short_op[1] = D3DSIO_MAD;
+    ps_short_op[2] = enc_dst(D3DSPR_TEMP, 0u, 0xFu, 0u, 0u);
+    ps_short_op[3] = enc_src(D3DSPR_INPUT, 0u, SWZ_XYZW, D3DSRCMOD_NONE, 0u);
+    assert(sm8x_compile_d3d_ps_bytecode(ps_short_op, 4u, NV9X_SM_ARCH_GA102, &tmp) == -ENOTSUP);
+
+    vs_bad_comment[0] = D3DVS_VER(1u, 1u);
+    vs_bad_comment[1] = D3DSIO_COMMENT(10u);
+    vs_bad_comment[2] = 0x12345678u;
+    assert(sm8x_compile_d3d_vs_bytecode(vs_bad_comment, 3u, NV9X_SM_ARCH_GA102, &tmp) == -ENOTSUP);
+
+    ps_bad_comment[0] = D3DPS_VER(1u, 1u);
+    ps_bad_comment[1] = D3DSIO_COMMENT(4u);
+    ps_bad_comment[2] = D3DSIO_END;
+    assert(sm8x_compile_d3d_ps_bytecode(ps_bad_comment, 3u, NV9X_SM_ARCH_GA102, &tmp) == -ENOTSUP);
+}
+
+static void test_ff_specular_without_lighting(void)
+{
+    nv9x_d3d_ff_key_t k_zero;
+    nv9x_d3d_ff_key_t k_attr;
+    nv9x_shader_bin_t b_zero;
+    nv9x_shader_bin_t b_attr;
+    uint32_t i;
+    int saw_spec_ald = 0;
+    int saw_zero_mov_before_spec_ast = 0;
+
+    memset(&k_zero, 0, sizeof(k_zero));
+    memset(&k_attr, 0, sizeof(k_attr));
+    memset(&b_zero, 0, sizeof(b_zero));
+    memset(&b_attr, 0, sizeof(b_attr));
+
+    k_zero.stage = NV9X_SHADER_STAGE_VS;
+    k_zero.lighting_enable = 0u;
+    k_zero.num_active_lights = 0u;
+    k_zero.specular_enable = 1u;
+
+    k_attr = k_zero;
+    k_attr.fvf = NV9X_FF_FVF_SPECULAR;
+
+    assert(sm8x_compile_d3d_ff(&k_zero, NV9X_SM_ARCH_GA102, &b_zero) == 0);
+    assert(sm8x_compile_d3d_ff(&k_attr, NV9X_SM_ARCH_GA102, &b_attr) == 0);
+    assert_valid_binary(&b_zero, NV9X_SM_ARCH_GA102, NV9X_SHADER_STAGE_VS, NV9X_SPH_TYPE_1);
+    assert_valid_binary(&b_attr, NV9X_SM_ARCH_GA102, NV9X_SHADER_STAGE_VS, NV9X_SPH_TYPE_1);
+
+    /* Unlit without FVF_SPECULAR must emit MOV_IMM 0.0f before AST slot 2. */
+    for (i = 0u; i < b_zero.insn_count; ++i) {
+        const uint8_t *p = b_zero.bytes + NV9X_SM8X_SPH_BYTES + i * 16u;
+        sm8x_insn128_t insn;
+        insn.lo = read_le64(p);
+        insn.hi = read_le64(p + 8u);
+        if (sm8x_insn_get_bits(&insn, 0u, 12u) == 0x322u && /* AST */
+            sm8x_insn_get_bits(&insn, 32u, 10u) == (2u * 16u)) { /* slot 2.x */
+            assert(i > 0u);
+            {
+                const uint8_t *pp = b_zero.bytes + NV9X_SM8X_SPH_BYTES + (i - 1u) * 16u;
+                sm8x_insn128_t prev;
+                prev.lo = read_le64(pp);
+                prev.hi = read_le64(pp + 8u);
+                assert(sm8x_insn_get_bits(&prev, 0u, 12u) == 0x802u); /* MOV_IMM */
+                assert(sm8x_insn_get_bits(&prev, 32u, 32u) == 0u);    /* 0.0f */
+                saw_zero_mov_before_spec_ast = 1;
+            }
+        }
+    }
+    assert(saw_zero_mov_before_spec_ast == 1);
+
+    /* Unlit with FVF_SPECULAR must load vertex attribute slot 5 (offset 80). */
+    for (i = 0u; i < b_attr.insn_count; ++i) {
+        const uint8_t *p = b_attr.bytes + NV9X_SM8X_SPH_BYTES + i * 16u;
+        sm8x_insn128_t insn;
+        insn.lo = read_le64(p);
+        insn.hi = read_le64(p + 8u);
+        if (sm8x_insn_get_bits(&insn, 0u, 12u) == 0x321u && /* ALD */
+            sm8x_insn_get_bits(&insn, 32u, 10u) == (5u * 16u)) {
+            saw_spec_ald = 1;
+        }
+    }
+    assert(saw_spec_ald == 1);
+
+    sm8x_bin_free(&b_zero);
+    sm8x_bin_free(&b_attr);
+}
+
 int main(void)
 {
     test_portable_insn128_bitfields();
@@ -925,6 +1210,9 @@ int main(void)
     test_dce_and_const_fold();
     test_shader_cache_8mb_lru_eviction();
     test_spill_to_local_mem_and_tex_spill_safe();
+    test_mufu_sat_preserves_subop();
+    test_dx8_const_write_ps_tex_and_truncation();
+    test_ff_specular_without_lighting();
     printf("PASS: test_m3_sm8x_compiler\n");
     return 0;
 }
