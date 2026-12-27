@@ -647,12 +647,156 @@ static void test_vbeaf_disabled_fallback_and_unload(void)
     teardown_mock(&dev, hw, fw);
 }
 
+static void test_vbeaf_fix_round1_regressions(void)
+{
+    nv9x_device_t dev;
+    uint8_t *fw = NULL;
+    nv9x_mock_hw_t *hw = alloc_booted_mock(0x2206u, &fw, &dev);
+    nv9x_vbeaf_ctx_t *ctx = (nv9x_vbeaf_ctx_t *)calloc(1u, sizeof(*ctx));
+    uint32_t sys_pixels[64u * 16u];
+    parsed_method_t methods[64];
+    uint32_t mcnt;
+    uint32_t val;
+    uint32_t dwords_before;
+    uint32_t base_bos;
+    uint32_t ce_start;
+    uint32_t ce_dwords;
+    uint32_t expected_src_off;
+    uint32_t expected_dma_bytes;
+    uint32_t expected_scratch_addr;
+    uint32_t active_bytes;
+    uint32_t pb_copy[NV9X_VBEAF_PB_RING_DWORDS];
+    uint32_t i;
+
+    assert(ctx != NULL);
+    memset(sys_pixels, 0x3C, sizeof(sys_pixels));
+    base_bos = dev.mm->live_bo_count;
+
+    /* (1) Non-32bpp bitblt_sys must return SW fallback before allocating or emitting 0xC7B5 DMA. */
+    assert(nv9x_vbeaf_init_driver(ctx, &dev, 55u) == NV9X_VBEAF_OK);
+    assert(nv9x_vbeaf_set_video_mode(ctx, 0x0111u, 640u, 480u, 0u, 1u, 0u) == NV9X_VBEAF_OK); /* 16bpp */
+    assert(ctx->bytes_per_pixel == 2u);
+    dwords_before = dev.mm->cmd_total_dwords;
+    assert(nv9x_vbeaf_bitblt_sys(ctx, sys_pixels, 64u * 2u, 0u, 0u,
+                                 32u, 8u, 0u, 0u,
+                                 NV9X_VBEAF_MIX_REPLACE) == NV9X_VBEAF_SW_FALLBACK);
+    assert(ctx->sw_fallback_count == 1u);
+    assert(ctx->hw_ce_cmds == 0u);
+    assert(ctx->hw_2d_cmds == 0u);
+    assert(ctx->staging_bo_handle == 0u);
+    assert(ctx->scratch_bo_handle == 0u);
+    assert(dev.mm->cmd_total_dwords == dwords_before);
+
+    /* (2a) Host 32bpp bitblt_sys honors non-zero src_left/src_top and strided src_pitch > width*4. */
+    assert(nv9x_vbeaf_set_video_mode(ctx, 0x0140u, 640u, 480u, 0u, 2u, 0u) == NV9X_VBEAF_OK);
+    /* Reject src_left * 4 + width * 4 > src_pitch. */
+    assert(nv9x_vbeaf_bitblt_sys(ctx, sys_pixels, 64u, 10u, 0u,
+                                 8u, 4u, 0u, 0u,
+                                 NV9X_VBEAF_MIX_REPLACE) == NV9X_VBEAF_ERR_INVALID);
+    /* Valid strided subrect: src_left=4, src_top=2, w=8 (32B), h=4, src_pitch=64B. */
+    expected_src_off = (2u * 64u) + (4u * 4u);            /* 144 */
+    expected_dma_bytes = ((4u - 1u) * 64u) + (8u * 4u);   /* 224 != 128 packed */
+    ce_start = dev.mm->cmd_write_pos;
+    dwords_before = dev.mm->cmd_total_dwords;
+    assert(nv9x_vbeaf_bitblt_sys(ctx, sys_pixels, 64u, 4u, 2u,
+                                 8u, 4u, 16u, 24u,
+                                 NV9X_VBEAF_MIX_REPLACE) == NV9X_VBEAF_OK);
+    ce_dwords = dev.mm->cmd_total_dwords - dwords_before;
+    assert(ce_dwords > dev.mm->last_cmd_dwords);
+    /* First packet in ring is 0xC7B5 CE copy with exact src_off and strided dma_bytes. */
+    mcnt = parse_inc_stream(&dev.mm->cmd_ring[ce_start],
+                            ce_dwords - dev.mm->last_cmd_dwords, methods, 64u);
+    assert(find_method(methods, mcnt, NV9X_SUBC_CE, NV9X_METH_SET_OBJECT, &val));
+    assert(val == NV9X_CLS_CE);
+    assert(find_method(methods, mcnt, NV9X_SUBC_CE, NVC7B5_METH_OFFSET_IN_LOWER, &val));
+    assert(val == (uint32_t)((ctx->staging_gpu_va + expected_src_off) & 0xFFFFFFFFu));
+    assert(find_method(methods, mcnt, NV9X_SUBC_CE, NVC7B5_METH_LINE_LENGTH_IN, &val));
+    assert(val == expected_dma_bytes);
+    /* Last packet is 0x902D blit with src_pitch == 64 (not packed 32, not ctx->pitch 2560). */
+    mcnt = parse_inc_stream(&dev.mm->cmd_ring[dev.mm->last_cmd_offset],
+                            dev.mm->last_cmd_dwords, methods, 64u);
+    assert(find_method(methods, mcnt, NV9X_SUBC_2D, NV902D_METH_SET_SRC_PITCH, &val));
+    assert(val == 64u);
+
+    /* (4a) Host draw_line rejects extreme endpoint without overflow or hang. */
+    dwords_before = dev.mm->cmd_total_dwords;
+    assert(nv9x_vbeaf_draw_line(ctx, 0xFF00FF00u, 0, 0, 0x7FFFFFFF, 1, 1) == NV9X_VBEAF_ERR_RANGE);
+    assert(dev.mm->cmd_total_dwords == dwords_before);
+
+    nv9x_vbeaf_shutdown(ctx);
+    assert(dev.mm->live_bo_count == base_bos);
+
+    /* (2b) Standalone dev == NULL path stages into offscreen scratch end of BAR1_DOS (not LinearBasePtr). */
+    assert(nv9x_vbeaf_init_driver(ctx, NULL, 0u) == NV9X_VBEAF_OK);
+    /* (4b) Standalone draw_line also rejects 0x7FFFFFFF before SetVideoMode (limit 16384). */
+    assert(nv9x_vbeaf_draw_line(ctx, 0xFF00FF00u, 0, 0, 0x7FFFFFFF, 1, 1) == NV9X_VBEAF_ERR_RANGE);
+    assert(ctx->pb_total_dwords == 0u);
+
+    assert(nv9x_vbeaf_set_video_mode(ctx, 0x0140u, 640u, 480u, 0u, 2u, 0u) == NV9X_VBEAF_OK);
+    active_bytes = 2560u * 480u * 2u;
+    expected_scratch_addr = ctx->hdr.LinearBasePtr + (ctx->hdr.TotalMemory * 1024u) - (4u * 64u);
+    assert(expected_scratch_addr > ctx->hdr.LinearBasePtr + active_bytes);
+
+    ce_start = ctx->pb_write_pos;
+    dwords_before = ctx->pb_total_dwords;
+    assert(nv9x_vbeaf_bitblt_sys(ctx, sys_pixels, 64u, 4u, 2u,
+                                 8u, 4u, 16u, 24u,
+                                 NV9X_VBEAF_MIX_REPLACE) == NV9X_VBEAF_OK);
+    ce_dwords = ctx->pb_total_dwords - dwords_before;
+    assert(ce_dwords > ctx->pb_last_dwords);
+    for (i = 0u; i < ce_dwords; ++i) {
+        pb_copy[i] = ctx->pb_ring[(ce_start + i) % NV9X_VBEAF_PB_RING_DWORDS];
+    }
+    mcnt = parse_inc_stream(pb_copy, ce_dwords - ctx->pb_last_dwords, methods, 64u);
+    assert(find_method(methods, mcnt, NV9X_SUBC_CE, NVC7B5_METH_OFFSET_OUT_LOWER, &val));
+    assert(val != ctx->hdr.LinearBasePtr);
+    assert(val == expected_scratch_addr);
+    assert(find_method(methods, mcnt, NV9X_SUBC_CE, NVC7B5_METH_LINE_LENGTH_IN, &val));
+    assert(val == expected_dma_bytes);
+    /* Verify 2D blit reads from scratch_addr with src_pitch == 64 (not ctx->pitch 2560). */
+    mcnt = parse_inc_stream(&pb_copy[ce_dwords - ctx->pb_last_dwords],
+                            ctx->pb_last_dwords, methods, 64u);
+    assert(find_method(methods, mcnt, NV9X_SUBC_2D, NV902D_METH_SET_SRC_OFFSET_LOWER, &val));
+    assert(val == expected_scratch_addr);
+    assert(find_method(methods, mcnt, NV9X_SUBC_2D, NV902D_METH_SET_SRC_PITCH, &val));
+    assert(val == 64u);
+
+    /* Reject oversized standalone scratch overlapping active buffers. */
+    dwords_before = ctx->pb_total_dwords;
+    assert(nv9x_vbeaf_bitblt_sys(ctx, sys_pixels, 64u * 1024u, 0u, 0u,
+                                 8u, 512u, 0u, 0u,
+                                 NV9X_VBEAF_MIX_REPLACE) == NV9X_VBEAF_SW_FALLBACK);
+    assert(ctx->pb_total_dwords == dwords_before);
+
+    /* (3) Standalone draw_rect, bitblt, and src_trans_blt reject UINT32_MAX coordinate overflow. */
+    dwords_before = ctx->pb_total_dwords;
+    assert(nv9x_vbeaf_draw_rect(ctx, 0xFF0000FFu, 0xFFFFFFFFu, 0u, 4u, 4u) == NV9X_VBEAF_ERR_RANGE);
+    assert(nv9x_vbeaf_draw_rect(ctx, 0xFF0000FFu, 0u, 0xFFFFFFFFu, 4u, 4u) == NV9X_VBEAF_ERR_RANGE);
+    assert(nv9x_vbeaf_bitblt(ctx, 0xFFFFFFFFu, 0u, 4u, 4u, 0u, 0u,
+                             NV9X_VBEAF_MIX_REPLACE) == NV9X_VBEAF_ERR_RANGE);
+    assert(nv9x_vbeaf_bitblt(ctx, 0u, 0u, 4u, 4u, 0xFFFFFFFFu, 0u,
+                             NV9X_VBEAF_MIX_REPLACE) == NV9X_VBEAF_ERR_RANGE);
+    assert(nv9x_vbeaf_src_trans_blt(ctx, 0u, 0xFFFFFFFFu, 4u, 4u, 0u, 0u,
+                                    0x00FF00FFu, NV9X_VBEAF_MIX_REPLACE) == NV9X_VBEAF_ERR_RANGE);
+    assert(ctx->pb_total_dwords == dwords_before);
+
+    /* Also verify (x + w) * 4u overflow when ctx->pitch < 4u. */
+    ctx->pitch = 0u;
+    assert(nv9x_vbeaf_draw_rect(ctx, 0xFF0000FFu, 0x40000000u, 0u, 4u, 4u) == NV9X_VBEAF_ERR_RANGE);
+    assert(ctx->pb_total_dwords == dwords_before);
+
+    nv9x_vbeaf_shutdown(ctx);
+    free(ctx);
+    teardown_mock(&dev, hw, fw);
+}
+
 int main(void)
 {
     test_vbeaf_binary_header_and_entry_points();
     test_vbeaf_init_clamps_vram_and_sets_pci_id();
     test_vbeaf_accel_2d_ce_cursor_and_palette();
     test_vbeaf_disabled_fallback_and_unload();
+    test_vbeaf_fix_round1_regressions();
     printf("PASS: test_m2_vbeaf\n");
     return 0;
 }

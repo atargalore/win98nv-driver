@@ -198,65 +198,124 @@ static void vbeaf_record_pb(nv9x_vbeaf_ctx_t *ctx, const uint32_t *words,
     ctx->pb_total_dwords += count;
 }
 
-static void vbeaf_emit_pb_2d_rect(nv9x_vbeaf_ctx_t *ctx, uint32_t color,
-                                  uint32_t x, uint32_t y,
-                                  uint32_t w, uint32_t h)
+static int vbeaf_emit_pb_2d_rect(nv9x_vbeaf_ctx_t *ctx, uint32_t color,
+                                 uint32_t x, uint32_t y,
+                                 uint32_t w, uint32_t h)
 {
     uint32_t pb_buf[32];
     uint32_t dst_fmt[2];
     uint32_t dst_geom[5];
     uint32_t color_words[2];
     uint32_t rect_pts[4];
+    uint32_t x1;
+    uint32_t y1;
+    uint32_t dst_pitch;
     nv9x_pb_t pb;
+
+    if (w > (0xFFFFFFFFu - x) || h > (0xFFFFFFFFu - y)) {
+        return NV9X_VBEAF_ERR_RANGE;
+    }
+    x1 = x + w;
+    y1 = y + h;
+    if (ctx->pitch >= 4u) {
+        dst_pitch = ctx->pitch;
+    } else {
+        if (x1 > (0xFFFFFFFFu / 4u)) {
+            return NV9X_VBEAF_ERR_RANGE;
+        }
+        dst_pitch = x1 * 4u;
+    }
 
     dst_fmt[0] = NV902D_FMT_A8R8G8B8;
     dst_fmt[1] = NV902D_LAYOUT_PITCH;
-    dst_geom[0] = (ctx->pitch >= 4u) ? ctx->pitch : ((x + w) * 4u);
-    dst_geom[1] = x + w;
-    dst_geom[2] = y + h;
+    dst_geom[0] = dst_pitch;
+    dst_geom[1] = x1;
+    dst_geom[2] = y1;
     dst_geom[3] = 0u;
     dst_geom[4] = ctx->hdr.LinearBasePtr;
     color_words[0] = NV902D_FMT_A8R8G8B8;
     color_words[1] = color;
     rect_pts[0] = x;
     rect_pts[1] = y;
-    rect_pts[2] = x + w;
-    rect_pts[3] = y + h;
+    rect_pts[2] = x1;
+    rect_pts[3] = y1;
 
     nv9x_pb_init(&pb, pb_buf, 32u);
-    if (nv9x_pb_emit_1(&pb, NV9X_SUBC_2D, NV9X_METH_SET_OBJECT, NV9X_CLS_2D) == 0 &&
-        nv9x_pb_emit(&pb, NV9X_SUBC_2D, NV902D_METH_SET_DST_FORMAT, 2u, dst_fmt) == 0 &&
-        nv9x_pb_emit(&pb, NV9X_SUBC_2D, NV902D_METH_SET_DST_PITCH, 5u, dst_geom) == 0 &&
-        nv9x_pb_emit_1(&pb, NV9X_SUBC_2D, NV902D_METH_SET_ROP, NV9X_VBEAF_ROP3_PATCOPY) == 0 &&
-        nv9x_pb_emit_1(&pb, NV9X_SUBC_2D, NV902D_METH_SET_OPERATION, NV902D_OP_SRCCOPY) == 0 &&
-        nv9x_pb_emit_1(&pb, NV9X_SUBC_2D, NV902D_METH_RENDER_SOLID_PRIM_MODE, NV902D_PRIM_MODE_RECTS) == 0 &&
-        nv9x_pb_emit(&pb, NV9X_SUBC_2D, NV902D_METH_SET_SOLID_PRIM_COLOR_FMT, 2u, color_words) == 0 &&
-        nv9x_pb_emit(&pb, NV9X_SUBC_2D, NV902D_METH_RENDER_SOLID_PRIM_X0, 4u, rect_pts) == 0) {
-        vbeaf_record_pb(ctx, pb_buf, pb.count_dwords);
-        ctx->hw_2d_cmds += 1u;
+    if (nv9x_pb_emit_1(&pb, NV9X_SUBC_2D, NV9X_METH_SET_OBJECT, NV9X_CLS_2D) != 0 ||
+        nv9x_pb_emit(&pb, NV9X_SUBC_2D, NV902D_METH_SET_DST_FORMAT, 2u, dst_fmt) != 0 ||
+        nv9x_pb_emit(&pb, NV9X_SUBC_2D, NV902D_METH_SET_DST_PITCH, 5u, dst_geom) != 0 ||
+        nv9x_pb_emit_1(&pb, NV9X_SUBC_2D, NV902D_METH_SET_ROP, NV9X_VBEAF_ROP3_PATCOPY) != 0 ||
+        nv9x_pb_emit_1(&pb, NV9X_SUBC_2D, NV902D_METH_SET_OPERATION, NV902D_OP_SRCCOPY) != 0 ||
+        nv9x_pb_emit_1(&pb, NV9X_SUBC_2D, NV902D_METH_RENDER_SOLID_PRIM_MODE, NV902D_PRIM_MODE_RECTS) != 0 ||
+        nv9x_pb_emit(&pb, NV9X_SUBC_2D, NV902D_METH_SET_SOLID_PRIM_COLOR_FMT, 2u, color_words) != 0 ||
+        nv9x_pb_emit(&pb, NV9X_SUBC_2D, NV902D_METH_RENDER_SOLID_PRIM_X0, 4u, rect_pts) != 0) {
+        return NV9X_VBEAF_ERR_INVALID;
     }
+    vbeaf_record_pb(ctx, pb_buf, pb.count_dwords);
+    ctx->hw_2d_cmds += 1u;
+    return NV9X_VBEAF_OK;
 }
 
-static void vbeaf_emit_pb_2d_blit(nv9x_vbeaf_ctx_t *ctx,
-                                  uint32_t sx, uint32_t sy,
-                                  uint32_t dx, uint32_t dy,
-                                  uint32_t w, uint32_t h,
-                                  uint32_t use_ckey, uint32_t ckey_color)
+static int vbeaf_emit_pb_2d_blit(nv9x_vbeaf_ctx_t *ctx,
+                                 uint32_t src_base, uint32_t src_pitch,
+                                 uint32_t sx, uint32_t sy,
+                                 uint32_t dst_base, uint32_t dst_pitch,
+                                 uint32_t dx, uint32_t dy,
+                                 uint32_t w, uint32_t h,
+                                 uint32_t use_ckey, uint32_t ckey_color)
 {
     uint32_t pb_buf[48];
     uint32_t fmt[2];
-    uint32_t geom[5];
+    uint32_t dst_geom[5];
+    uint32_t src_geom[5];
     uint32_t ckey[3];
     uint32_t pfm[12];
+    uint32_t sx1;
+    uint32_t sy1;
+    uint32_t dx1;
+    uint32_t dy1;
+    uint32_t eff_src_pitch;
+    uint32_t eff_dst_pitch;
     nv9x_pb_t pb;
+
+    if (w > (0xFFFFFFFFu - sx) || h > (0xFFFFFFFFu - sy) ||
+        w > (0xFFFFFFFFu - dx) || h > (0xFFFFFFFFu - dy)) {
+        return NV9X_VBEAF_ERR_RANGE;
+    }
+    sx1 = sx + w;
+    sy1 = sy + h;
+    dx1 = dx + w;
+    dy1 = dy + h;
+
+    if (dst_pitch >= 4u) {
+        eff_dst_pitch = dst_pitch;
+    } else {
+        if (dx1 > (0xFFFFFFFFu / 4u)) {
+            return NV9X_VBEAF_ERR_RANGE;
+        }
+        eff_dst_pitch = dx1 * 4u;
+    }
+    if (src_pitch >= 4u) {
+        eff_src_pitch = src_pitch;
+    } else {
+        if (sx1 > (0xFFFFFFFFu / 4u)) {
+            return NV9X_VBEAF_ERR_RANGE;
+        }
+        eff_src_pitch = sx1 * 4u;
+    }
 
     fmt[0] = NV902D_FMT_A8R8G8B8;
     fmt[1] = NV902D_LAYOUT_PITCH;
-    geom[0] = (ctx->pitch >= 4u) ? ctx->pitch : ((dx + w) * 4u);
-    geom[1] = dx + w;
-    geom[2] = dy + h;
-    geom[3] = 0u;
-    geom[4] = ctx->hdr.LinearBasePtr;
+    dst_geom[0] = eff_dst_pitch;
+    dst_geom[1] = dx1;
+    dst_geom[2] = dy1;
+    dst_geom[3] = 0u;
+    dst_geom[4] = dst_base;
+    src_geom[0] = eff_src_pitch;
+    src_geom[1] = sx1;
+    src_geom[2] = sy1;
+    src_geom[3] = 0u;
+    src_geom[4] = src_base;
 
     pfm[0] = dx;
     pfm[1] = dy;
@@ -274,36 +333,34 @@ static void vbeaf_emit_pb_2d_blit(nv9x_vbeaf_ctx_t *ctx,
     nv9x_pb_init(&pb, pb_buf, 48u);
     if (nv9x_pb_emit_1(&pb, NV9X_SUBC_2D, NV9X_METH_SET_OBJECT, NV9X_CLS_2D) != 0 ||
         nv9x_pb_emit(&pb, NV9X_SUBC_2D, NV902D_METH_SET_DST_FORMAT, 2u, fmt) != 0 ||
-        nv9x_pb_emit(&pb, NV9X_SUBC_2D, NV902D_METH_SET_DST_PITCH, 5u, geom) != 0) {
-        return;
-    }
-    geom[1] = sx + w;
-    geom[2] = sy + h;
-    if (nv9x_pb_emit(&pb, NV9X_SUBC_2D, NV902D_METH_SET_SRC_FORMAT, 2u, fmt) != 0 ||
-        nv9x_pb_emit(&pb, NV9X_SUBC_2D, NV902D_METH_SET_SRC_PITCH, 5u, geom) != 0) {
-        return;
+        nv9x_pb_emit(&pb, NV9X_SUBC_2D, NV902D_METH_SET_DST_PITCH, 5u, dst_geom) != 0 ||
+        nv9x_pb_emit(&pb, NV9X_SUBC_2D, NV902D_METH_SET_SRC_FORMAT, 2u, fmt) != 0 ||
+        nv9x_pb_emit(&pb, NV9X_SUBC_2D, NV902D_METH_SET_SRC_PITCH, 5u, src_geom) != 0) {
+        return NV9X_VBEAF_ERR_INVALID;
     }
     if (use_ckey != 0u) {
         ckey[0] = NV902D_COLOR_KEY_FMT_A8R8G8B8;
         ckey[1] = ckey_color;
         ckey[2] = 1u;
         if (nv9x_pb_emit(&pb, NV9X_SUBC_2D, NV902D_METH_SET_COLOR_KEY_FORMAT, 3u, ckey) != 0) {
-            return;
+            return NV9X_VBEAF_ERR_INVALID;
         }
     } else if (nv9x_pb_emit_1(&pb, NV9X_SUBC_2D, NV902D_METH_SET_COLOR_KEY_ENABLE, 0u) != 0) {
-        return;
+        return NV9X_VBEAF_ERR_INVALID;
     }
-    if (nv9x_pb_emit_1(&pb, NV9X_SUBC_2D, NV902D_METH_SET_OPERATION, NV902D_OP_SRCCOPY) == 0 &&
-        nv9x_pb_emit_1(&pb, NV9X_SUBC_2D, NV902D_METH_PIXELS_SAFE_OVERLAP, 1u) == 0 &&
-        nv9x_pb_emit_1(&pb, NV9X_SUBC_2D, NV902D_METH_PIXELS_SAMPLE_MODE, NV902D_SAMPLE_CORNER_POINT) == 0 &&
-        nv9x_pb_emit(&pb, NV9X_SUBC_2D, NV902D_METH_PIXELS_DST_X0, 12u, pfm) == 0) {
-        vbeaf_record_pb(ctx, pb_buf, pb.count_dwords);
-        ctx->hw_2d_cmds += 1u;
+    if (nv9x_pb_emit_1(&pb, NV9X_SUBC_2D, NV902D_METH_SET_OPERATION, NV902D_OP_SRCCOPY) != 0 ||
+        nv9x_pb_emit_1(&pb, NV9X_SUBC_2D, NV902D_METH_PIXELS_SAFE_OVERLAP, 1u) != 0 ||
+        nv9x_pb_emit_1(&pb, NV9X_SUBC_2D, NV902D_METH_PIXELS_SAMPLE_MODE, NV902D_SAMPLE_CORNER_POINT) != 0 ||
+        nv9x_pb_emit(&pb, NV9X_SUBC_2D, NV902D_METH_PIXELS_DST_X0, 12u, pfm) != 0) {
+        return NV9X_VBEAF_ERR_INVALID;
     }
+    vbeaf_record_pb(ctx, pb_buf, pb.count_dwords);
+    ctx->hw_2d_cmds += 1u;
+    return NV9X_VBEAF_OK;
 }
 
-static void vbeaf_emit_pb_ce_copy(nv9x_vbeaf_ctx_t *ctx, uint32_t src_addr,
-                                  uint32_t dst_addr, uint32_t size)
+static int vbeaf_emit_pb_ce_copy(nv9x_vbeaf_ctx_t *ctx, uint32_t src_addr,
+                                 uint32_t dst_addr, uint32_t size)
 {
     uint32_t pb_buf[16];
     uint32_t offs[4];
@@ -311,6 +368,9 @@ static void vbeaf_emit_pb_ce_copy(nv9x_vbeaf_ctx_t *ctx, uint32_t src_addr,
     uint32_t launch;
     nv9x_pb_t pb;
 
+    if (size == 0u) {
+        return NV9X_VBEAF_ERR_INVALID;
+    }
     offs[0] = 0u;
     offs[1] = src_addr;
     offs[2] = 0u;
@@ -326,13 +386,95 @@ static void vbeaf_emit_pb_ce_copy(nv9x_vbeaf_ctx_t *ctx, uint32_t src_addr,
 
     /* Always bind AMPERE_DMA_COPY_B (0xC7B5), never Hopper 0xC8B5. */
     nv9x_pb_init(&pb, pb_buf, 16u);
-    if (nv9x_pb_emit_1(&pb, NV9X_SUBC_CE, NV9X_METH_SET_OBJECT, NV9X_CLS_CE) == 0 &&
-        nv9x_pb_emit(&pb, NV9X_SUBC_CE, NVC7B5_METH_OFFSET_IN_UPPER, 4u, offs) == 0 &&
-        nv9x_pb_emit(&pb, NV9X_SUBC_CE, NVC7B5_METH_LINE_LENGTH_IN, 2u, dims) == 0 &&
-        nv9x_pb_emit_1(&pb, NV9X_SUBC_CE, NVC7B5_METH_LAUNCH_DMA, launch) == 0) {
-        vbeaf_record_pb(ctx, pb_buf, pb.count_dwords);
-        ctx->hw_ce_cmds += 1u;
+    if (nv9x_pb_emit_1(&pb, NV9X_SUBC_CE, NV9X_METH_SET_OBJECT, NV9X_CLS_CE) != 0 ||
+        nv9x_pb_emit(&pb, NV9X_SUBC_CE, NVC7B5_METH_OFFSET_IN_UPPER, 4u, offs) != 0 ||
+        nv9x_pb_emit(&pb, NV9X_SUBC_CE, NVC7B5_METH_LINE_LENGTH_IN, 2u, dims) != 0 ||
+        nv9x_pb_emit_1(&pb, NV9X_SUBC_CE, NVC7B5_METH_LAUNCH_DMA, launch) != 0) {
+        return NV9X_VBEAF_ERR_INVALID;
     }
+    vbeaf_record_pb(ctx, pb_buf, pb.count_dwords);
+    ctx->hw_ce_cmds += 1u;
+    return NV9X_VBEAF_OK;
+}
+
+static int vbeaf_bitblt_sys_standalone(nv9x_vbeaf_ctx_t *ctx,
+                                       const void *src_addr, uint32_t src_off,
+                                       uint32_t eff_src_pitch,
+                                       uint32_t dma_bytes,
+                                       uint32_t scratch_bytes,
+                                       uint32_t dst_left, uint32_t dst_top,
+                                       uint32_t width, uint32_t height)
+{
+    uint32_t total_kb;
+    uint32_t total_vram_bytes;
+    uint32_t active_bytes = 0u;
+    uint32_t scratch_off;
+    uint32_t scratch_addr;
+    uint32_t src_dma_addr;
+    uint32_t prev_pos;
+    uint32_t prev_last_off;
+    uint32_t prev_last_dw;
+    uint32_t prev_total_dw;
+    uint32_t prev_ce_cmds;
+    int rc;
+
+    total_kb = (ctx->total_vram_kb > 0u) ? ctx->total_vram_kb : ctx->hdr.TotalMemory;
+    if (total_kb == 0u || total_kb > (0xFFFFFFFFu / 1024u)) {
+        return vbeaf_sw_fallback(ctx);
+    }
+    total_vram_bytes = total_kb * 1024u;
+
+    if (ctx->pitch > 0u && ctx->height > 0u) {
+        uint32_t bufs = (ctx->num_buffers > 0u) ? ctx->num_buffers : 1u;
+        uint32_t frame_bytes;
+        if (ctx->height > (0xFFFFFFFFu / ctx->pitch)) {
+            return vbeaf_sw_fallback(ctx);
+        }
+        frame_bytes = ctx->pitch * ctx->height;
+        if (bufs > (0xFFFFFFFFu / frame_bytes)) {
+            return vbeaf_sw_fallback(ctx);
+        }
+        active_bytes = frame_bytes * bufs;
+    }
+
+    /* Stage into offscreen scratch at the end of BAR1_DOS; never clobber offset 0. */
+    if (scratch_bytes == 0u || scratch_bytes >= total_vram_bytes) {
+        return vbeaf_sw_fallback(ctx);
+    }
+    scratch_off = total_vram_bytes - scratch_bytes;
+    if (scratch_off == 0u || scratch_off < active_bytes ||
+        ctx->hdr.LinearBasePtr > (0xFFFFFFFFu - scratch_off)) {
+        return vbeaf_sw_fallback(ctx);
+    }
+    scratch_addr = ctx->hdr.LinearBasePtr + scratch_off;
+    src_dma_addr = (uint32_t)(uintptr_t)src_addr;
+    if (src_dma_addr > (0xFFFFFFFFu - src_off)) {
+        return NV9X_VBEAF_ERR_RANGE;
+    }
+    src_dma_addr += src_off;
+
+    prev_pos = ctx->pb_write_pos;
+    prev_last_off = ctx->pb_last_off;
+    prev_last_dw = ctx->pb_last_dwords;
+    prev_total_dw = ctx->pb_total_dwords;
+    prev_ce_cmds = ctx->hw_ce_cmds;
+
+    rc = vbeaf_emit_pb_ce_copy(ctx, src_dma_addr, scratch_addr, dma_bytes);
+    if (rc != NV9X_VBEAF_OK) {
+        return rc;
+    }
+    rc = vbeaf_emit_pb_2d_blit(ctx, scratch_addr, eff_src_pitch, 0u, 0u,
+                               ctx->hdr.LinearBasePtr, ctx->pitch,
+                               dst_left, dst_top, width, height, 0u, 0u);
+    if (rc != NV9X_VBEAF_OK) {
+        ctx->pb_write_pos = prev_pos;
+        ctx->pb_last_off = prev_last_off;
+        ctx->pb_last_dwords = prev_last_dw;
+        ctx->pb_total_dwords = prev_total_dw;
+        ctx->hw_ce_cmds = prev_ce_cmds;
+        return rc;
+    }
+    return NV9X_VBEAF_OK;
 }
 
 #if !NV9X_VBEAF_STANDALONE
@@ -377,28 +519,35 @@ static void vbeaf_free_bo_ioctl(nv9x_vbeaf_ctx_t *ctx, uint32_t *handle)
     *handle = 0u;
 }
 
-static int vbeaf_ensure_sys_bos(nv9x_vbeaf_ctx_t *ctx, uint64_t needed_bytes)
+static int vbeaf_ensure_sys_bos(nv9x_vbeaf_ctx_t *ctx,
+                                uint64_t staging_needed,
+                                uint64_t scratch_needed)
 {
     uint32_t new_stage = 0u;
     uint32_t new_scratch = 0u;
     uint64_t stage_va = 0ULL;
     uint64_t scratch_va = 0ULL;
-    uint64_t alloc_sz = needed_bytes;
+    uint64_t stage_sz = staging_needed;
+    uint64_t scratch_sz = scratch_needed;
     int rc;
 
     if (ctx->staging_bo_handle != 0u && ctx->scratch_bo_handle != 0u &&
-        ctx->staging_bo_size >= needed_bytes && ctx->scratch_bo_size >= needed_bytes) {
+        ctx->staging_bo_size >= staging_needed &&
+        ctx->scratch_bo_size >= scratch_needed) {
         return 0;
     }
-    if (alloc_sz < 65536ULL) {
-        alloc_sz = 65536ULL;
+    if (stage_sz < 65536ULL) {
+        stage_sz = 65536ULL;
     }
-    rc = vbeaf_alloc_bo_ioctl(ctx, NV9X_HEAP_SYS_COHERENT_GART, alloc_sz,
+    if (scratch_sz < 65536ULL) {
+        scratch_sz = 65536ULL;
+    }
+    rc = vbeaf_alloc_bo_ioctl(ctx, NV9X_HEAP_SYS_COHERENT_GART, stage_sz,
                               &new_stage, &stage_va);
     if (rc != 0) {
         return rc;
     }
-    rc = vbeaf_alloc_bo_ioctl(ctx, NV9X_HEAP_BAR1_LOCKABLE, alloc_sz,
+    rc = vbeaf_alloc_bo_ioctl(ctx, NV9X_HEAP_BAR1_LOCKABLE, scratch_sz,
                               &new_scratch, &scratch_va);
     if (rc != 0) {
         vbeaf_free_bo_ioctl(ctx, &new_stage);
@@ -408,10 +557,10 @@ static int vbeaf_ensure_sys_bos(nv9x_vbeaf_ctx_t *ctx, uint64_t needed_bytes)
     vbeaf_free_bo_ioctl(ctx, &ctx->scratch_bo_handle);
     ctx->staging_bo_handle = new_stage;
     ctx->staging_gpu_va = stage_va;
-    ctx->staging_bo_size = alloc_sz;
+    ctx->staging_bo_size = stage_sz;
     ctx->scratch_bo_handle = new_scratch;
     ctx->scratch_gpu_va = scratch_va;
-    ctx->scratch_bo_size = alloc_sz;
+    ctx->scratch_bo_size = scratch_sz;
     return 0;
 }
 
@@ -426,8 +575,7 @@ static int vbeaf_emit_solid_rect(nv9x_vbeaf_ctx_t *ctx, uint32_t color,
         return NV9X_VBEAF_OK;
     }
     if (ctx->dev == NULL) {
-        vbeaf_emit_pb_2d_rect(ctx, color, x, y, w, h);
-        return NV9X_VBEAF_OK;
+        return vbeaf_emit_pb_2d_rect(ctx, color, x, y, w, h);
     }
     if (ctx->fb_bo_handle == 0u || ctx->pitch < 4u) {
         return NV9X_VBEAF_ERR_INVALID;
@@ -458,8 +606,7 @@ static int vbeaf_emit_solid_rect(nv9x_vbeaf_ctx_t *ctx, uint32_t color,
     if (w == 0u || h == 0u) {
         return NV9X_VBEAF_OK;
     }
-    vbeaf_emit_pb_2d_rect(ctx, color, x, y, w, h);
-    return NV9X_VBEAF_OK;
+    return vbeaf_emit_pb_2d_rect(ctx, color, x, y, w, h);
 }
 #endif
 
@@ -846,6 +993,8 @@ int nv9x_vbeaf_draw_line(nv9x_vbeaf_ctx_t *ctx, uint32_t color,
                          int32_t x1, int32_t y1, int32_t x2, int32_t y2,
                          uint32_t draw_last_pixel)
 {
+    int32_t limit_w;
+    int32_t limit_h;
     int32_t dx;
     int32_t dy;
     int32_t sx;
@@ -861,6 +1010,12 @@ int nv9x_vbeaf_draw_line(nv9x_vbeaf_ctx_t *ctx, uint32_t color,
     }
     if (x1 < 0 || y1 < 0 || x2 < 0 || y2 < 0) {
         return NV9X_VBEAF_ERR_INVALID;
+    }
+    /* Bound endpoints before Bresenham math to prevent signed 32-bit overflow and hangs. */
+    limit_w = (ctx->width > 0u && ctx->width <= 16384u) ? (int32_t)ctx->width : 16384;
+    limit_h = (ctx->height > 0u && ctx->height <= 16384u) ? (int32_t)ctx->height : 16384;
+    if (x1 >= limit_w || y1 >= limit_h || x2 >= limit_w || y2 >= limit_h) {
+        return NV9X_VBEAF_ERR_RANGE;
     }
 
     /* Fast path for axis-aligned horizontal and vertical lines. */
@@ -893,7 +1048,7 @@ int nv9x_vbeaf_draw_line(nv9x_vbeaf_ctx_t *ctx, uint32_t color,
         return vbeaf_emit_solid_rect(ctx, color, (uint32_t)x1, (uint32_t)top, 1u, len);
     }
 
-    /* Integer Bresenham with horizontal span coalescing (zero FP). */
+    /* Integer Bresenham with horizontal span coalescing (zero FP, strictly bounded). */
     dx = (x2 >= x1) ? (x2 - x1) : (x1 - x2);
     dy = (y2 >= y1) ? (y2 - y1) : (y1 - y2);
     sx = (x1 < x2) ? 1 : -1;
@@ -966,12 +1121,16 @@ int nv9x_vbeaf_bitblt(nv9x_vbeaf_ctx_t *ctx,
     }
 
 #if NV9X_VBEAF_STANDALONE
-    vbeaf_emit_pb_2d_blit(ctx, left, top, dst_left, dst_top, width, height, 0u, 0u);
-    return NV9X_VBEAF_OK;
+    return vbeaf_emit_pb_2d_blit(ctx,
+                                 ctx->hdr.LinearBasePtr, ctx->pitch, left, top,
+                                 ctx->hdr.LinearBasePtr, ctx->pitch, dst_left, dst_top,
+                                 width, height, 0u, 0u);
 #else
     if (ctx->dev == NULL) {
-        vbeaf_emit_pb_2d_blit(ctx, left, top, dst_left, dst_top, width, height, 0u, 0u);
-        return NV9X_VBEAF_OK;
+        return vbeaf_emit_pb_2d_blit(ctx,
+                                     ctx->hdr.LinearBasePtr, ctx->pitch, left, top,
+                                     ctx->hdr.LinearBasePtr, ctx->pitch, dst_left, dst_top,
+                                     width, height, 0u, 0u);
     }
     {
         nv9x_blit2d_req_t req;
@@ -1013,10 +1172,13 @@ int nv9x_vbeaf_bitblt_sys(nv9x_vbeaf_ctx_t *ctx,
 {
     uint32_t bpp_bytes;
     uint32_t row_bytes;
-    uint32_t copy_bytes;
+    uint32_t src_x_bytes;
+    uint32_t src_y_off;
+    uint32_t src_off;
+    uint32_t dma_bytes;
+    uint32_t scratch_bytes;
+    uint32_t staging_bytes;
 
-    (void)src_left;
-    (void)src_top;
     if (!vbeaf_is_enabled(ctx)) {
         return vbeaf_sw_fallback(ctx);
     }
@@ -1026,30 +1188,49 @@ int nv9x_vbeaf_bitblt_sys(nv9x_vbeaf_ctx_t *ctx,
     if (width == 0u || height == 0u) {
         return NV9X_VBEAF_OK;
     }
+    bpp_bytes = (ctx->bytes_per_pixel > 0u) ? ctx->bytes_per_pixel : 4u;
+    /* FERMI_TWOD_A (0x902D) blit path supports A8R8G8B8 only; fall back before allocating/DMA. */
+    if (bpp_bytes != 4u) {
+        return vbeaf_sw_fallback(ctx);
+    }
     if (src_addr == NULL || src_pitch == 0u) {
         return NV9X_VBEAF_ERR_INVALID;
     }
-    bpp_bytes = (ctx->bytes_per_pixel > 0u) ? ctx->bytes_per_pixel : 4u;
-    if (width > (0xFFFFFFFFu / bpp_bytes)) {
+    if (width > (0xFFFFFFFFu / bpp_bytes) ||
+        src_left > (0xFFFFFFFFu / bpp_bytes) ||
+        src_top > (0xFFFFFFFFu - height)) {
         return NV9X_VBEAF_ERR_INVALID;
     }
     row_bytes = width * bpp_bytes;
-    if (row_bytes > src_pitch || height > (0xFFFFFFFFu / row_bytes)) {
+    src_x_bytes = src_left * bpp_bytes;
+    if (src_x_bytes > src_pitch || row_bytes > (src_pitch - src_x_bytes)) {
         return NV9X_VBEAF_ERR_INVALID;
     }
-    copy_bytes = row_bytes * height;
+    if (src_top > (0xFFFFFFFFu / src_pitch) ||
+        height > (0xFFFFFFFFu / src_pitch)) {
+        return NV9X_VBEAF_ERR_INVALID;
+    }
+    src_y_off = src_top * src_pitch;
+    if (src_y_off > (0xFFFFFFFFu - src_x_bytes)) {
+        return NV9X_VBEAF_ERR_INVALID;
+    }
+    src_off = src_y_off + src_x_bytes;
+    scratch_bytes = height * src_pitch;
+    dma_bytes = ((height - 1u) * src_pitch) + row_bytes;
+    if (src_off > (0xFFFFFFFFu - dma_bytes)) {
+        return NV9X_VBEAF_ERR_INVALID;
+    }
+    staging_bytes = src_off + dma_bytes;
 
 #if NV9X_VBEAF_STANDALONE
-    vbeaf_emit_pb_ce_copy(ctx, (uint32_t)(uintptr_t)src_addr,
-                          ctx->hdr.LinearBasePtr, copy_bytes);
-    vbeaf_emit_pb_2d_blit(ctx, 0u, 0u, dst_left, dst_top, width, height, 0u, 0u);
-    return NV9X_VBEAF_OK;
+    return vbeaf_bitblt_sys_standalone(ctx, src_addr, src_off, src_pitch,
+                                       dma_bytes, scratch_bytes,
+                                       dst_left, dst_top, width, height);
 #else
     if (ctx->dev == NULL) {
-        vbeaf_emit_pb_ce_copy(ctx, (uint32_t)(uintptr_t)src_addr,
-                              ctx->hdr.LinearBasePtr, copy_bytes);
-        vbeaf_emit_pb_2d_blit(ctx, 0u, 0u, dst_left, dst_top, width, height, 0u, 0u);
-        return NV9X_VBEAF_OK;
+        return vbeaf_bitblt_sys_standalone(ctx, src_addr, src_off, src_pitch,
+                                           dma_bytes, scratch_bytes,
+                                           dst_left, dst_top, width, height);
     }
     {
         nv9x_dma_copy_req_t dreq;
@@ -1061,7 +1242,8 @@ int nv9x_vbeaf_bitblt_sys(nv9x_vbeaf_ctx_t *ctx,
         if (ctx->fb_bo_handle == 0u || ctx->pitch < 4u) {
             return NV9X_VBEAF_ERR_INVALID;
         }
-        rc = vbeaf_ensure_sys_bos(ctx, (uint64_t)copy_bytes);
+        rc = vbeaf_ensure_sys_bos(ctx, (uint64_t)staging_bytes,
+                                  (uint64_t)scratch_bytes);
         if (rc != 0) {
             return rc;
         }
@@ -1070,9 +1252,9 @@ int nv9x_vbeaf_bitblt_sys(nv9x_vbeaf_ctx_t *ctx,
         vbeaf_zero(&drsp, (uint32_t)sizeof(drsp));
         dreq.src_handle = ctx->staging_bo_handle;
         dreq.dst_handle = ctx->scratch_bo_handle;
-        dreq.src_off = 0ULL;
+        dreq.src_off = (uint64_t)src_off;
         dreq.dst_off = 0ULL;
-        dreq.size = (uint64_t)copy_bytes;
+        dreq.size = (uint64_t)dma_bytes;
         rc = nv9x_vxd_ioctl(ctx->dev, ctx->pid, NV9X_IOCTL_BO_DMA_COPY,
                             &dreq, (uint32_t)sizeof(dreq),
                             &drsp, (uint32_t)sizeof(drsp), &bytes_ret);
@@ -1092,20 +1274,17 @@ int nv9x_vbeaf_bitblt_sys(nv9x_vbeaf_ctx_t *ctx,
         breq.dst_y = dst_top;
         breq.width = width;
         breq.height = height;
-        breq.src_pitch = row_bytes;
+        breq.src_pitch = src_pitch;
         breq.dst_pitch = ctx->pitch;
         breq.op_flags = NV9X_BLIT_OP_SRCCOPY;
-        if (bpp_bytes == 4u) {
-            rc = nv9x_blit_2d(ctx->dev, ctx->pid, &breq);
-            if (rc == 0) {
-                ctx->hw_2d_cmds += 1u;
-                if (ctx->dev->mm != NULL) {
-                    ctx->pending_fence = ctx->dev->mm->last_fence;
-                }
+        rc = nv9x_blit_2d(ctx->dev, ctx->pid, &breq);
+        if (rc == 0) {
+            ctx->hw_2d_cmds += 1u;
+            if (ctx->dev->mm != NULL) {
+                ctx->pending_fence = ctx->dev->mm->last_fence;
             }
-            return rc;
         }
-        return NV9X_VBEAF_OK;
+        return rc;
     }
 #endif
 }
@@ -1127,14 +1306,16 @@ int nv9x_vbeaf_src_trans_blt(nv9x_vbeaf_ctx_t *ctx,
     }
 
 #if NV9X_VBEAF_STANDALONE
-    vbeaf_emit_pb_2d_blit(ctx, left, top, dst_left, dst_top, width, height,
-                          1u, transparent_color);
-    return NV9X_VBEAF_OK;
+    return vbeaf_emit_pb_2d_blit(ctx,
+                                 ctx->hdr.LinearBasePtr, ctx->pitch, left, top,
+                                 ctx->hdr.LinearBasePtr, ctx->pitch, dst_left, dst_top,
+                                 width, height, 1u, transparent_color);
 #else
     if (ctx->dev == NULL) {
-        vbeaf_emit_pb_2d_blit(ctx, left, top, dst_left, dst_top, width, height,
-                              1u, transparent_color);
-        return NV9X_VBEAF_OK;
+        return vbeaf_emit_pb_2d_blit(ctx,
+                                     ctx->hdr.LinearBasePtr, ctx->pitch, left, top,
+                                     ctx->hdr.LinearBasePtr, ctx->pitch, dst_left, dst_top,
+                                     width, height, 1u, transparent_color);
     }
     {
         nv9x_blit2d_req_t req;
