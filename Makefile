@@ -43,9 +43,10 @@ VXD_SRCS := \
 	src/vxd/nvdisplay.c \
 	src/vxd/dos_3d_blit.c \
 	src/vxd/minivdd_vga.c \
+	src/vxd/vbe30.c \
 	src/vxd/vxd_main.c
 
-VXD_OBJS := $(patsubst %.c,$(OW_OBJ_DIR)/%.obj,$(notdir $(VXD_SRCS))) $(OW_OBJ_DIR)/vxd_entry.obj
+VXD_OBJS := $(patsubst %.c,$(OW_OBJ_DIR)/%.obj,$(notdir $(VXD_SRCS))) $(OW_OBJ_DIR)/vxd_entry.obj $(OW_OBJ_DIR)/vbe_pm16.obj
 
 DRV16_OBJS := $(OW_OBJ_DIR)/nv9x_drv.obj $(OW_OBJ_DIR)/drv16_entry.obj
 
@@ -83,11 +84,17 @@ $(OW_OBJ_DIR)/dos_3d_blit.obj: src/vxd/dos_3d_blit.c src/vxd/vxd_platform.h incl
 $(OW_OBJ_DIR)/minivdd_vga.obj: src/vxd/minivdd_vga.c src/vxd/vxd_platform.h | $(OW_OBJ_DIR)
 	$(WCC386) $(VXD_CFLAGS) -fo=$@ $<
 
+$(OW_OBJ_DIR)/vbe30.obj: src/vxd/vbe30.c src/vxd/vxd_platform.h | $(OW_OBJ_DIR)
+	$(WCC386) $(VXD_CFLAGS) -fo=$@ $<
+
 $(OW_OBJ_DIR)/vxd_main.obj: src/vxd/vxd_main.c src/vxd/vxd_platform.h | $(OW_OBJ_DIR)
 	$(WCC386) $(VXD_CFLAGS) -fo=$@ $<
 
 $(OW_OBJ_DIR)/vxd_entry.obj: src/vxd/vxd_entry.asm | $(OW_OBJ_DIR)
 	$(WASM) -3p -mf -zq -fo=$@ $<
+
+$(OW_OBJ_DIR)/vbe_pm16.obj: src/vxd/vbe_pm16.asm | $(OW_OBJ_DIR)
+	$(NASM) -f obj -DNV9X_OMF -o $@ $<
 
 $(DIST_DIR)/NV9X.VXD: $(VXD_OBJS) | dist-dir
 	@printf '%s\n' \

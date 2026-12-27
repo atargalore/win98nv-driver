@@ -18,6 +18,23 @@ target_include_directories(nv9x_common PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/include
 )
 
+# Assemble relocatable VBE 4F0Ah PM table from single-source vbe_pm16.asm.
+find_program(NASM_EXECUTABLE nasm REQUIRED)
+set(VBE_PM16_OBJ "${CMAKE_CURRENT_BINARY_DIR}/vbe_pm16_host.o")
+add_custom_command(
+    OUTPUT "${VBE_PM16_OBJ}"
+    COMMAND "${NASM_EXECUTABLE}" -f elf64 -DNV9X_ELF64
+            -o "${VBE_PM16_OBJ}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/src/vxd/vbe_pm16.asm"
+    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/vxd/vbe_pm16.asm"
+    COMMENT "Assembling src/vxd/vbe_pm16.asm (ELF64)"
+    VERBATIM
+)
+set_source_files_properties("${VBE_PM16_OBJ}" PROPERTIES
+    EXTERNAL_OBJECT TRUE
+    GENERATED TRUE
+)
+
 # Ring-0 VxD host-testable core (zero FP, stack frames strictly <= 512 bytes).
 add_library(nv9x_vxd_core STATIC
     src/vxd/pci_bar_pat.c
@@ -27,7 +44,9 @@ add_library(nv9x_vxd_core STATIC
     src/vxd/nvdisplay.c
     src/vxd/dos_3d_blit.c
     src/vxd/minivdd_vga.c
+    src/vxd/vbe30.c
     src/vxd/vxd_main.c
+    "${VBE_PM16_OBJ}"
 )
 target_include_directories(nv9x_vxd_core PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/src/vxd
@@ -93,4 +112,10 @@ if(NV9X_BUILD_TESTS AND NOT CMAKE_CROSSCOMPILING)
     )
     target_link_libraries(test_m2_minivdd_vga PRIVATE nv9x_vxd_core nv9x_mock_hw)
     add_test(NAME test_m2_minivdd_vga COMMAND test_m2_minivdd_vga)
+
+    add_executable(test_m2_vbe30
+        tests/test_m2_vbe30.c
+    )
+    target_link_libraries(test_m2_vbe30 PRIVATE nv9x_vxd_core nv9x_mock_hw)
+    add_test(NAME test_m2_vbe30 COMMAND test_m2_vbe30)
 endif()

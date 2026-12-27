@@ -967,6 +967,187 @@ typedef struct nv9x_dos_rect {
     uint32_t h;
 } nv9x_dos_rect_t;
 
+/* ------------------------------------------------------------------ */
+/* Task 7: Synthetic VESA VBE 1.2 / 2.0 / 3.0 Engine (4F00h-4F0Bh)    */
+/* ------------------------------------------------------------------ */
+
+#define NV9X_VBE_VERSION_30             0x0300u
+#define NV9X_VBE_OK                     0x004Fu
+#define NV9X_VBE_FAIL                   0x014Fu
+#define NV9X_VBE_UNSUPPORTED            0x024Fu
+#define NV9X_VBE_INVALID_MODE           0x034Fu
+
+#define NV9X_VBE_MODE_ATTR_SUPPORTED    (1u << 0)
+#define NV9X_VBE_MODE_ATTR_OPT_INFO     (1u << 1)
+#define NV9X_VBE_MODE_ATTR_COLOR        (1u << 3)
+#define NV9X_VBE_MODE_ATTR_GRAPHICS     (1u << 4)
+#define NV9X_VBE_MODE_ATTR_NO_WINDOWED  (1u << 6)
+#define NV9X_VBE_MODE_ATTR_LFB          (1u << 7)
+#define NV9X_VBE_MODE_ATTR_TRIPLE_BUF   (1u << 10)
+
+#define NV9X_VBE_MODE_FLAG_LFB          0x4000u
+#define NV9X_VBE_MODE_FLAG_NO_CLEAR     0x8000u
+#define NV9X_VBE_MODE_NUM_MASK          0x01FFu
+
+#define NV9X_VBE_CAP_DAC_SWITCHABLE     0x00000001u
+#define NV9X_VBE_VRAM_MIN_MB            8u
+#define NV9X_VBE_VRAM_MAX_MB            32u
+#define NV9X_VBE_MODE_COUNT             55u
+#define NV9X_VBE_OEM_STR                "NV9X Virtual VBE 3.0"
+#define NV9X_VBE_VENDOR_STR             "NV9X"
+#define NV9X_VBE_PROD_REV_STR           "1.0"
+#define NV9X_VBE_MODE_LIST_OFF          0x0022u
+#define NV9X_VBE_V12_OEM_OFF            0x0092u
+#define NV9X_VBE_OEM_DATA_OFF           0x0100u
+
+#pragma pack(push, 1)
+
+/* Exact 512-byte VESA VBE 3.0 VbeInfoBlock. */
+typedef struct nv9x_vbe_info_block {
+    uint8_t  vbe_signature[4];          /* +0x000: "VESA" ("VBE2" input) */
+    uint16_t vbe_version;               /* +0x004: 0x0300 */
+    uint32_t oem_string_ptr;            /* +0x006: seg:off */
+    uint32_t capabilities;              /* +0x00A: D0=1 (6/8-bit DAC) */
+    uint32_t video_mode_ptr;            /* +0x00E: seg:off */
+    uint16_t total_memory;              /* +0x012: 64 KB blocks (<= 512) */
+    uint16_t oem_software_rev;          /* +0x014: 0x0300 */
+    uint32_t oem_vendor_name_ptr;       /* +0x016: seg:off */
+    uint32_t oem_product_name_ptr;      /* +0x01A: seg:off */
+    uint32_t oem_product_rev_ptr;       /* +0x01E: seg:off */
+    uint8_t  reserved[222];             /* +0x022: mode list & VBE 1.2 OEM */
+    uint8_t  oem_data[256];             /* +0x100: VBE 2.0/3.0 OEM strings */
+} nv9x_vbe_info_block_t;
+
+/* Exact 256-byte VESA VBE 3.0 ModeInfoBlock. */
+typedef struct nv9x_vbe_mode_info {
+    uint16_t mode_attributes;           /* +0x00 */
+    uint8_t  win_a_attributes;          /* +0x02 */
+    uint8_t  win_b_attributes;          /* +0x03 */
+    uint16_t win_granularity;           /* +0x04 */
+    uint16_t win_size;                  /* +0x06 */
+    uint16_t win_a_segment;             /* +0x08 */
+    uint16_t win_b_segment;             /* +0x0A */
+    uint32_t win_func_ptr;              /* +0x0C */
+    uint16_t bytes_per_scan_line;       /* +0x10 */
+    uint16_t x_resolution;              /* +0x12 */
+    uint16_t y_resolution;              /* +0x14 */
+    uint8_t  x_char_size;               /* +0x16 */
+    uint8_t  y_char_size;               /* +0x17 */
+    uint8_t  number_of_planes;          /* +0x18 */
+    uint8_t  bits_per_pixel;            /* +0x19 */
+    uint8_t  number_of_banks;           /* +0x1A */
+    uint8_t  memory_model;              /* +0x1B */
+    uint8_t  bank_size;                 /* +0x1C */
+    uint8_t  number_of_image_pages;     /* +0x1D */
+    uint8_t  reserved1;                 /* +0x1E */
+    uint8_t  red_mask_size;             /* +0x1F */
+    uint8_t  red_field_position;        /* +0x20 */
+    uint8_t  green_mask_size;           /* +0x21 */
+    uint8_t  green_field_position;      /* +0x22 */
+    uint8_t  blue_mask_size;            /* +0x23 */
+    uint8_t  blue_field_position;       /* +0x24 */
+    uint8_t  rsvd_mask_size;            /* +0x25 */
+    uint8_t  rsvd_field_position;       /* +0x26 */
+    uint8_t  direct_color_mode_info;    /* +0x27 */
+    uint32_t phys_base_ptr;             /* +0x28 */
+    uint32_t reserved2;                 /* +0x2C */
+    uint16_t reserved3;                 /* +0x30 */
+    uint16_t lin_bytes_per_scan_line;   /* +0x32 */
+    uint8_t  bnk_number_of_image_pages; /* +0x34 */
+    uint8_t  lin_number_of_image_pages; /* +0x35 */
+    uint8_t  lin_red_mask_size;         /* +0x36 */
+    uint8_t  lin_red_field_position;    /* +0x37 */
+    uint8_t  lin_green_mask_size;       /* +0x38 */
+    uint8_t  lin_green_field_position;  /* +0x39 */
+    uint8_t  lin_blue_mask_size;        /* +0x3A */
+    uint8_t  lin_blue_field_position;   /* +0x3B */
+    uint8_t  lin_rsvd_mask_size;        /* +0x3C */
+    uint8_t  lin_rsvd_field_position;   /* +0x3D */
+    uint32_t max_pixel_clock;           /* +0x3E */
+    uint8_t  reserved4[190];            /* +0x42 */
+} nv9x_vbe_mode_info_t;
+
+/* VESA VBE 2.0/3.0 4F0Ah Protected Mode Interface Table header. */
+typedef struct nv9x_vbe_pm_table_hdr {
+    uint16_t set_window_off;            /* +0x00 */
+    uint16_t set_display_start_off;     /* +0x02 */
+    uint16_t set_palette_off;           /* +0x04 */
+    uint16_t io_priv_table_off;         /* +0x06 */
+} nv9x_vbe_pm_table_hdr_t;
+
+#pragma pack(pop)
+
+NV9X_STATIC_ASSERT(sizeof(nv9x_vbe_info_block_t) == 512u, "VbeInfoBlock must be 512 bytes");
+NV9X_STATIC_ASSERT(offsetof(nv9x_vbe_info_block_t, vbe_version) == 0x004u, "VbeVersion offset");
+NV9X_STATIC_ASSERT(offsetof(nv9x_vbe_info_block_t, oem_string_ptr) == 0x006u, "OemStringPtr offset");
+NV9X_STATIC_ASSERT(offsetof(nv9x_vbe_info_block_t, capabilities) == 0x00Au, "Capabilities offset");
+NV9X_STATIC_ASSERT(offsetof(nv9x_vbe_info_block_t, video_mode_ptr) == 0x00Eu, "VideoModePtr offset");
+NV9X_STATIC_ASSERT(offsetof(nv9x_vbe_info_block_t, total_memory) == 0x012u, "TotalMemory offset");
+NV9X_STATIC_ASSERT(offsetof(nv9x_vbe_info_block_t, oem_data) == 0x100u, "OemData offset");
+NV9X_STATIC_ASSERT(sizeof(nv9x_vbe_mode_info_t) == 256u, "ModeInfoBlock must be 256 bytes");
+NV9X_STATIC_ASSERT(offsetof(nv9x_vbe_mode_info_t, bytes_per_scan_line) == 0x10u, "BytesPerScanLine offset");
+NV9X_STATIC_ASSERT(offsetof(nv9x_vbe_mode_info_t, x_resolution) == 0x12u, "XResolution offset");
+NV9X_STATIC_ASSERT(offsetof(nv9x_vbe_mode_info_t, y_resolution) == 0x14u, "YResolution offset");
+NV9X_STATIC_ASSERT(offsetof(nv9x_vbe_mode_info_t, bits_per_pixel) == 0x19u, "BitsPerPixel offset");
+NV9X_STATIC_ASSERT(offsetof(nv9x_vbe_mode_info_t, phys_base_ptr) == 0x28u, "PhysBasePtr offset");
+NV9X_STATIC_ASSERT(offsetof(nv9x_vbe_mode_info_t, lin_bytes_per_scan_line) == 0x32u, "LinBytesPerScanLine offset");
+NV9X_STATIC_ASSERT(offsetof(nv9x_vbe_mode_info_t, max_pixel_clock) == 0x3Eu, "MaxPixelClock offset");
+NV9X_STATIC_ASSERT(sizeof(nv9x_vbe_pm_table_hdr_t) == 8u, "PM table header must be 8 bytes");
+
+typedef struct nv9x_vbe_saved_regs {
+    uint16_t mode;
+    uint16_t bank_idx;
+    uint32_t pitch_bytes;
+    uint32_t pixels_per_scanline;
+    uint32_t start_x;
+    uint32_t start_y;
+    uint32_t start_byte_off;
+    uint8_t  lfb_active;
+    uint8_t  dac_bits;
+    uint8_t  valid;
+    uint8_t  pad;
+} nv9x_vbe_saved_regs_t;
+
+typedef struct nv9x_vbe_state {
+    uint8_t                initialized;
+    uint8_t                lfb_active;
+    uint8_t                dac_bits;
+    uint8_t                flip_pending;
+    uint8_t                flip_occurred;
+    uint8_t                pad0[3];
+
+    uint16_t               current_mode;
+    uint16_t               bank_idx;
+    uint32_t               bank_byte_off;
+
+    uint32_t               cur_width;
+    uint32_t               cur_height;
+    uint32_t               cur_bpp;
+    uint32_t               bytes_per_pixel;
+    uint32_t               bytes_per_scanline;
+    uint32_t               pixels_per_scanline;
+    uint32_t               max_scanlines;
+
+    uint32_t               display_start_x;
+    uint32_t               display_start_y;
+    uint32_t               display_start_byte_off;
+    uint32_t               scheduled_start_byte_off;
+    uint32_t               vsync_flip_count;
+    uint32_t               vsync_pal_count;
+    uint32_t               native_refresh_hz;
+    uint32_t               last_pixel_clock_hz;
+
+    void                  *user_buf;
+    uint32_t               user_buf_len;
+    uint32_t               pm_table_len;
+
+    nv9x_vbe_saved_regs_t  saved_state;
+    nv9x_vbe_info_block_t  info_block;
+    nv9x_vbe_mode_info_t   mode_info;
+    uint8_t                palette_buf[256][4];
+    uint8_t                pm_table_buf[512];
+} nv9x_vbe_state_t;
+
 typedef struct nv9x_dos_state {
     void            *owner;
     uint8_t          dos3d_ready;
@@ -1055,6 +1236,7 @@ typedef struct nv9x_dos_state {
     /* Scratch buffers kept off the Ring-0 stack. */
     uint32_t         pb_scratch[NV9X_DOS_PB_SCRATCH_DWORDS];
     nv9x_gamma_lut_t gamma_restore_scratch;
+    nv9x_vbe_state_t vbe;
     uint8_t          text_mem[NV9X_DOS_TEXT_MEM_SIZE];
     uint8_t          planes[NV9X_DOS_PLANE_COUNT][NV9X_DOS_PLANE_SIZE];
 } nv9x_dos_state_t;
@@ -1079,6 +1261,13 @@ void              nv9x_minivdd_vga_write8(nv9x_device_t *dev, uint32_t offset, u
 uint8_t           nv9x_minivdd_vga_read8(nv9x_device_t *dev, uint32_t offset);
 int               nv9x_minivdd_focus_switch(nv9x_device_t *dev, uint32_t vm_id,
                                             int to_dos_fullscreen);
+
+extern const uint8_t  nv9x_vbe_pm_table_blob[];
+extern const uint32_t nv9x_vbe_pm_table_size;
+
+nv9x_vbe_state_t *nv9x_vbe_acquire(nv9x_device_t *dev);
+void              nv9x_vbe_bind_buffer(nv9x_device_t *dev, void *buf, uint32_t len);
+int               nv9x_vbe_dispatch(nv9x_device_t *dev, nv9x_x86_regs_t *r);
 
 #ifdef __cplusplus
 }

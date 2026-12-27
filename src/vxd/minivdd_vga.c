@@ -397,10 +397,9 @@ int nv9x_minivdd_int10(nv9x_device_t *dev, nv9x_x86_regs_t *r)
     ah = (uint8_t)(ax >> 8);
     al = (uint8_t)(ax & 0xFFu);
 
-    /* VESA VBE 4F00h..4F0Bh hook point — wired by Task 7 (vbe30.c). */
+    /* VESA VBE 4F00h..4F0Bh dispatch to vbe30.c. */
     if (ah == 0x4Fu) {
-        r->eax = (r->eax & 0xFFFF0000u) | 0x014Fu;
-        return -ENOSYS;
+        return nv9x_vbe_dispatch(dev, r);
     }
 
     switch (ah) {
