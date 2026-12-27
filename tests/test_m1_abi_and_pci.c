@@ -223,13 +223,24 @@ static void test_pushbuf_emit(void)
     const uint32_t method = 0x0300u;
     const uint32_t count = 3u;
     const uint32_t expected_hdr =
-        (2u << 29) | (count << 16) | (subc << 13) | (method >> 2);
+        (1u << 29) | (count << 16) | (subc << 13) | (method >> 2);
+    const uint32_t expected_non_inc =
+        (3u << 29) | (count << 16) | (subc << 13) | (method >> 2);
+
+    assert(NV9X_PB_OP_INC_METHOD == 1u);
+    assert((NV9X_PB_OP_INC_METHOD << 29) == 0x20000000u);
+    assert(NV9X_PB_OP_NON_INC == 3u);
+    assert((NV9X_PB_OP_NON_INC << 29) == 0x60000000u);
+    assert(NV9X_PB_OP_INLINE == 4u);
+    assert(NV9X_PB_OP_ONE_INC == 5u);
+    assert(nv9x_pb_hdr_non_inc(subc, method, count) == expected_non_inc);
 
     memset(buf, 0, sizeof(buf));
     nv9x_pb_init(&pb, buf, 6u);
     assert(nv9x_pb_emit(&pb, subc, method, count, words) == 0);
     assert(pb.count_dwords == 4u);
     assert(buf[0] == expected_hdr);
+    assert((buf[0] & 0xE0000000u) == 0x20000000u);
     assert(buf[1] == words[0]);
     assert(buf[2] == words[1]);
     assert(buf[3] == words[2]);

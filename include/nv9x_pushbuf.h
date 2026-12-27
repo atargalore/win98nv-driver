@@ -11,9 +11,16 @@
 extern "C" {
 #endif
 
-/* Volta/Ampere/Ada GPFIFO command header opcodes (bits 31:29). */
-#define NV9X_PB_OP_INC_METHOD   2u
-#define NV9X_PB_OP_NON_INC      6u
+/*
+ * Volta/Ampere/Ada GPFIFO DMA_SEC_OP opcodes (bits 31:29), per
+ * NVIDIA/open-gpu-kernel-modules src/common/sdk/nvidia/inc/class/clc56f.h:
+ *   NVC56F_DMA_SEC_OP_INC_METHOD       = 1 (0x20000000)
+ *   NVC56F_DMA_SEC_OP_NON_INC_METHOD   = 3 (0x60000000)
+ *   NVC56F_DMA_SEC_OP_IMMD_DATA_METHOD = 4 (0x80000000)
+ *   NVC56F_DMA_SEC_OP_ONE_INC          = 5 (0xA0000000)
+ */
+#define NV9X_PB_OP_INC_METHOD   1u
+#define NV9X_PB_OP_NON_INC      3u
 #define NV9X_PB_OP_INLINE       4u
 #define NV9X_PB_OP_ONE_INC      5u
 
