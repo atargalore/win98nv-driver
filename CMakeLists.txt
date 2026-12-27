@@ -21,6 +21,7 @@ target_include_directories(nv9x_common PUBLIC
 # Ring-0 VxD host-testable core (zero FP, stack frames strictly <= 512 bytes).
 add_library(nv9x_vxd_core STATIC
     src/vxd/pci_bar_pat.c
+    src/vxd/vram_vmm.c
     src/vxd/vxd_main.c
 )
 target_include_directories(nv9x_vxd_core PUBLIC
@@ -56,4 +57,10 @@ if(NV9X_BUILD_TESTS AND NOT CMAKE_CROSSCOMPILING)
     )
     target_link_libraries(test_m1_pci_pat_bootstage PRIVATE nv9x_vxd_core nv9x_mock_hw)
     add_test(NAME test_m1_pci_pat_bootstage COMMAND test_m1_pci_pat_bootstage)
+
+    add_executable(test_m1_vram_vmm
+        tests/test_m1_vram_vmm.c
+    )
+    target_link_libraries(test_m1_vram_vmm PRIVATE nv9x_vxd_core nv9x_mock_hw)
+    add_test(NAME test_m1_vram_vmm COMMAND test_m1_vram_vmm)
 endif()

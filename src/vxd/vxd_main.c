@@ -142,14 +142,131 @@ static int nv9x_ioctl_reload_config(nv9x_device_t *dev,
     return 0;
 }
 
+static int nv9x_ioctl_bo_alloc(nv9x_device_t *dev, uint32_t pid,
+                               const void *in_buf, uint32_t in_len,
+                               void *out_buf, uint32_t out_len,
+                               uint32_t *bytes_ret)
+{
+    nv9x_bo_alloc_req_t req;
+    int rc;
+
+    if (in_buf == NULL || in_len < (uint32_t)sizeof(req) ||
+        out_buf == NULL || out_len < (uint32_t)sizeof(req)) {
+        return -EINVAL;
+    }
+    memcpy(&req, in_buf, sizeof(req));
+    req.handle = 0u;
+    req.gpu_va = 0ULL;
+    req.vram_off = 0ULL;
+    req.cpu_ptr = 0ULL;
+
+    rc = nv9x_bo_alloc(dev, pid, req.heap, req.size, req.align,
+                       &req.handle, &req.gpu_va, &req.vram_off);
+    if (rc != 0) {
+        return rc;
+    }
+    if (req.heap <= NV9X_HEAP_BAR1_UC && dev->bar1_lin != NULL) {
+        req.cpu_ptr = (uint64_t)(uintptr_t)dev->bar1_lin + req.vram_off;
+    }
+    memcpy(out_buf, &req, sizeof(req));
+    if (bytes_ret != NULL) {
+        *bytes_ret = (uint32_t)sizeof(req);
+    }
+    return 0;
+}
+
+static int nv9x_ioctl_bo_free(nv9x_device_t *dev, uint32_t pid,
+                              const void *in_buf, uint32_t in_len)
+{
+    nv9x_bo_free_req_t req;
+
+    if (in_buf == NULL || in_len < (uint32_t)sizeof(req)) {
+        return -EINVAL;
+    }
+    memcpy(&req, in_buf, sizeof(req));
+    return nv9x_bo_free(dev, pid, req.handle);
+}
+
+static int nv9x_ioctl_bo_map(nv9x_device_t *dev, uint32_t pid,
+                             const void *in_buf, uint32_t in_len,
+                             void *out_buf, uint32_t out_len,
+                             uint32_t *bytes_ret)
+{
+    nv9x_bo_map_req_t req;
+    int rc;
+
+    if (in_buf == NULL || in_len < (uint32_t)sizeof(req) ||
+        out_buf == NULL || out_len < (uint32_t)sizeof(req)) {
+        return -EINVAL;
+    }
+    memcpy(&req, in_buf, sizeof(req));
+    rc = nv9x_bo_map(dev, pid, &req);
+    if (rc != 0) {
+        return rc;
+    }
+    memcpy(out_buf, &req, sizeof(req));
+    if (bytes_ret != NULL) {
+        *bytes_ret = (uint32_t)sizeof(req);
+    }
+    return 0;
+}
+
+static int nv9x_ioctl_bo_unmap(nv9x_device_t *dev, uint32_t pid,
+                               const void *in_buf, uint32_t in_len)
+{
+    nv9x_bo_free_req_t req;
+
+    if (in_buf == NULL || in_len < (uint32_t)sizeof(req)) {
+        return -EINVAL;
+    }
+    memcpy(&req, in_buf, sizeof(req));
+    return nv9x_bo_unmap(dev, pid, req.handle);
+}
+
+static int nv9x_ioctl_bo_dma_copy(nv9x_device_t *dev, uint32_t pid,
+                                  const void *in_buf, uint32_t in_len,
+                                  void *out_buf, uint32_t out_len,
+                                  uint32_t *bytes_ret)
+{
+    nv9x_dma_copy_req_t req;
+    int rc;
+
+    if (in_buf == NULL || in_len < (uint32_t)sizeof(req)) {
+        return -EINVAL;
+    }
+    memcpy(&req, in_buf, sizeof(req));
+    rc = nv9x_bo_dma_copy(dev, pid, &req);
+    if (rc != 0) {
+        return rc;
+    }
+    if (dev->mm != NULL) {
+        req.fence_out = dev->mm->last_fence;
+    }
+    if (out_buf != NULL && out_len >= (uint32_t)sizeof(req)) {
+        memcpy(out_buf, &req, sizeof(req));
+        if (bytes_ret != NULL) {
+            *bytes_ret = (uint32_t)sizeof(req);
+        }
+    }
+    return 0;
+}
+
+static int nv9x_ioctl_blit_2d(nv9x_device_t *dev, uint32_t pid,
+                              const void *in_buf, uint32_t in_len)
+{
+    nv9x_blit2d_req_t req;
+
+    if (in_buf == NULL || in_len < (uint32_t)sizeof(req)) {
+        return -EINVAL;
+    }
+    memcpy(&req, in_buf, sizeof(req));
+    return nv9x_blit_2d(dev, pid, &req);
+}
+
 int nv9x_vxd_ioctl(nv9x_device_t *dev, uint32_t pid, uint32_t code,
                    const void *in_buf, uint32_t in_len,
                    void *out_buf, uint32_t out_len, uint32_t *bytes_ret)
 {
-    (void)pid;
-    (void)in_buf;
-    (void)in_len;
-
     if (bytes_ret != NULL) {
         *bytes_ret = 0u;
     }
@@ -162,6 +279,21 @@ int nv9x_vxd_ioctl(nv9x_device_t *dev, uint32_t pid, uint32_t code,
         return nv9x_ioctl_get_caps(dev, out_buf, out_len, bytes_ret);
     case NV9X_IOCTL_RELOAD_CONFIG:
         return nv9x_ioctl_reload_config(dev, out_buf, out_len, bytes_ret);
+    case NV9X_IOCTL_BO_ALLOC:
+        return nv9x_ioctl_bo_alloc(dev, pid, in_buf, in_len,
+                                   out_buf, out_len, bytes_ret);
+    case NV9X_IOCTL_BO_FREE:
+        return nv9x_ioctl_bo_free(dev, pid, in_buf, in_len);
+    case NV9X_IOCTL_BO_MAP:
+        return nv9x_ioctl_bo_map(dev, pid, in_buf, in_len,
+                                 out_buf, out_len, bytes_ret);
+    case NV9X_IOCTL_BO_UNMAP:
+        return nv9x_ioctl_bo_unmap(dev, pid, in_buf, in_len);
+    case NV9X_IOCTL_BO_DMA_COPY:
+        return nv9x_ioctl_bo_dma_copy(dev, pid, in_buf, in_len,
+                                      out_buf, out_len, bytes_ret);
+    case NV9X_IOCTL_BLIT_2D:
+        return nv9x_ioctl_blit_2d(dev, pid, in_buf, in_len);
     default:
         return -ENOSYS;
     }

@@ -327,9 +327,9 @@ static void test_ioctl_get_caps_and_reload_config(void)
     assert(dev.cfg.serial_log == 1u);
     assert(dev.cfg.reported_vram_mb == 512u);
 
-    /* Unimplemented later-task IOCTLs return -ENOSYS cleanly. */
+    /* Wired BO_ALLOC rejects empty buffers with -EINVAL; later-task IOCTLs return -ENOSYS. */
     assert(nv9x_vxd_ioctl(&dev, 100u, NV9X_IOCTL_BO_ALLOC,
-                          NULL, 0u, NULL, 0u, &bytes_ret) == -ENOSYS);
+                          NULL, 0u, NULL, 0u, &bytes_ret) == -EINVAL);
     assert(nv9x_vxd_ioctl(&dev, 100u, NV9X_IOCTL_MODE_SET,
                           NULL, 0u, NULL, 0u, &bytes_ret) == -ENOSYS);
     assert(nv9x_vxd_ioctl(&dev, 100u, NV9X_IOCTL_CHAN_CREATE,
