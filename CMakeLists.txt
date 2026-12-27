@@ -98,6 +98,16 @@ target_include_directories(nv9x_pvr_core PUBLIC
 )
 target_link_libraries(nv9x_pvr_core PUBLIC nv9x_dd32_hal nv9x_common)
 
+# OpenGL 1.5 / 2.1 WGL ICD & Mesa 24.3.x nvc0 winsys bridge (host-testable).
+add_library(nv9x_gl_core STATIC
+    src/gl/nvgl9x_winsys.c
+    src/gl/nvgl9x_icd.c
+)
+target_include_directories(nv9x_gl_core PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/gl
+)
+target_link_libraries(nv9x_gl_core PUBLIC nv9x_common)
+
 # Later milestones add Win32 PE targets under CMAKE_CROSSCOMPILING.
 
 if(NV9X_BUILD_TESTS AND NOT CMAKE_CROSSCOMPILING)
@@ -225,4 +235,16 @@ if(NV9X_BUILD_TESTS AND NOT CMAKE_CROSSCOMPILING)
     )
     target_link_libraries(test_m4_powervr_sgl PRIVATE nv9x_pvr_core nv9x_dd32_hal nv9x_common)
     add_test(NAME test_m4_powervr_sgl COMMAND test_m4_powervr_sgl)
+
+    add_executable(test_m4_opengl_icd
+        tests/test_m4_opengl_icd.c
+    )
+    target_include_directories(test_m4_opengl_icd PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/gl
+    )
+    target_compile_definitions(test_m4_opengl_icd PRIVATE
+        NV9X_NVGL9X_DLL="${CMAKE_CURRENT_SOURCE_DIR}/dist/nv9x/NVGL9X.DLL"
+    )
+    target_link_libraries(test_m4_opengl_icd PRIVATE nv9x_gl_core nv9x_vxd_core nv9x_mock_hw nv9x_common)
+    add_test(NAME test_m4_opengl_icd COMMAND test_m4_opengl_icd)
 endif()

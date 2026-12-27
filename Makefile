@@ -296,8 +296,19 @@ $(DIST_DIR)/SGLHW.INI: src/common/nv9x_config.c include/nv9x_config.h include/nv
 pvr: m3 $(DIST_DIR)/SGL.DLL $(DIST_DIR)/SGLHW.INI
 	@echo "[pvr] Built SGL.DLL (142 alphabetical exports) and SGLHW.INI under $(DIST_DIR)."
 
-gl: m1
-	@echo "[gl] OpenGL target placeholder (NVGL9X.DLL added in Task 15)."
+GL_SRCS := \
+	src/common/nv9x_config.c \
+	src/gl/nvgl9x_winsys.c \
+	src/gl/nvgl9x_icd.c
+
+GL_CFLAGS := -std=c11 -O2 -Wall -Wextra -Werror -Iinclude -Isrc/gl
+GL_LDFLAGS := -shared -static-libgcc -Wl,--enable-stdcall-fixup,--kill-at
+
+$(DIST_DIR)/NVGL9X.DLL: $(GL_SRCS) src/gl/nvgl9x_winsys.h src/gl/nvgl9x.def | dist-dir
+	$(MINGW_CC) $(GL_CFLAGS) $(GL_SRCS) src/gl/nvgl9x.def -o $@ $(GL_LDFLAGS)
+
+gl: m1 $(DIST_DIR)/NVGL9X.DLL
+	@echo "[gl] Built NVGL9X.DLL (12 Drv* WGL ICD exports) under $(DIST_DIR)."
 
 cpl: m1
 	@echo "[cpl] Control Panel target placeholder (NV9X.CPL added in Task 16)."

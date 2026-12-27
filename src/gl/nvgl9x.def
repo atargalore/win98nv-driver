@@ -1,0 +1,14 @@
+LIBRARY NVGL9X
+EXPORTS
+    DrvCreateContext
+    DrvCreateLayerContext
+    DrvDeleteContext
+    DrvSetContext
+    DrvReleaseContext
+    DrvCopyContext
+    DrvShareLists
+    DrvSetPixelFormat
+    DrvDescribePixelFormat
+    DrvSwapBuffers
+    DrvGetProcAddress
+    DrvValidateVersion
