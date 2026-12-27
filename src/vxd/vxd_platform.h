@@ -34,6 +34,9 @@ extern "C" {
 #ifndef EINVAL
 #define EINVAL      22
 #endif
+#ifndef ENOSPC
+#define ENOSPC      28
+#endif
 #ifndef ERANGE
 #define ERANGE      34
 #endif
@@ -371,6 +374,8 @@ typedef struct nv9x_mm {
     uint32_t          slab_active_count;
     uint32_t          va_leaf_count;
     uint32_t          va_dir_count;
+    uint32_t          free_node_count;
+    uint32_t          live_buddy_allocs;
     uint16_t          pde2_ref[4];
     uint16_t          node_free_head;
     uint16_t          pad0[3];
@@ -463,6 +468,7 @@ int      nv9x_vxd_ioctl(nv9x_device_t *dev, uint32_t pid, uint32_t code,
 
 /* Task 3: VRAM/BAR1 buddy allocator, 40-bit VA manager, per-PID table, CE/2D. */
 int      nv9x_mm_init(nv9x_device_t *dev, uint64_t total_vram, uint64_t wpr2_lo);
+void     nv9x_mm_destroy(nv9x_device_t *dev);
 int      nv9x_bo_alloc(nv9x_device_t *dev, uint32_t pid, uint32_t heap,
                        uint64_t size, uint32_t align,
                        uint32_t *out_handle, uint64_t *out_gpu_va,

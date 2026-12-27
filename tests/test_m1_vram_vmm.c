@@ -170,6 +170,7 @@ static void test_bar1_4_partitions_stay_in_bounds(void)
     assert(off_full == NV9X_BAR1_UC_OFF);
     assert(nv9x_bo_free(&dev, 100u, h_full) == 0);
 
+    nv9x_mm_destroy(&dev);
     free(hw);
 }
 
@@ -256,6 +257,7 @@ static void test_high_vram_alignment_subslab_and_coalesce(void)
     assert(nv9x_bo_free(&dev, 100u, h_4g) == 0);
     assert(dev.mm->heaps[NV9X_HEAP_VRAM_ONLY].free_bytes == high_free_initial);
 
+    nv9x_mm_destroy(&dev);
     free(hw);
 }
 
@@ -305,6 +307,7 @@ static void test_cross_heap_overflow_returns_enomem_safely(void)
     assert(dev.mm->live_bo_count == 0u);
     assert(dev.vram_free_bytes == NV9X_BAR1_SIZE + RTX3080_HIGH_SIZE);
 
+    nv9x_mm_destroy(&dev);
     free(hw);
 }
 
@@ -478,9 +481,73 @@ static void test_ce_dma_copy_and_2d_blit_pushbuf(void)
     assert(find_method(methods, mcnt, NV9X_SUBC_2D, NV902D_METH_SET_COLOR_KEY, &val));
     assert(val == 0x00FF00FFu);
 
-    /* Unsupported ROP returns -ENOSYS so callers can fall back cleanly. */
-    blit.op_flags = 0x5Au;
-    assert(nv9x_blit_2d(&dev, 100u, &blit) == -ENOSYS);
+    /* 2D DSTCOLORKEY is unsupported on 0x902D: must return -ENOSYS without emitting words. */
+    {
+        uint32_t dwords_before = dev.mm->cmd_total_dwords;
+        uint64_t fence_before = dev.mm->last_fence;
+        nv9x_blit2d_req_t bad;
+
+        blit.op_flags = NV9X_BLIT_OP_DSTCOLORKEY;
+        blit.rop_or_color = 0x00FF00FFu;
+        assert(nv9x_blit_2d(&dev, 100u, &blit) == -ENOSYS);
+        assert(dev.mm->cmd_total_dwords == dwords_before);
+        assert(dev.mm->last_fence == fence_before);
+
+        /* Unsupported ROP returns -ENOSYS with zero emitted words. */
+        blit.op_flags = 0x5Au;
+        assert(nv9x_blit_2d(&dev, 100u, &blit) == -ENOSYS);
+        assert(dev.mm->cmd_total_dwords == dwords_before);
+        assert(dev.mm->last_fence == fence_before);
+
+        /* Dst pitch < 4 bytes. */
+        memset(&bad, 0, sizeof(bad));
+        bad.dst_handle = h_dst;
+        bad.width = 4u;
+        bad.height = 4u;
+        bad.dst_pitch = 3u;
+        bad.op_flags = NV9X_BLIT_OP_PATCOPY;
+        assert(nv9x_blit_2d(&dev, 100u, &bad) == -EINVAL);
+
+        /* Dst row width ((dst_x + width) * 4) exceeds dst_pitch. */
+        bad.dst_pitch = 64u;
+        bad.dst_x = 12u;
+        bad.width = 5u; /* (12 + 5) * 4 = 68 > 64 */
+        assert(nv9x_blit_2d(&dev, 100u, &bad) == -EINVAL);
+
+        /* Dst rows ((dst_y + height) * dst_pitch) exceed dst->size (0x20000). */
+        bad.dst_x = 0u;
+        bad.width = 16u;
+        bad.dst_pitch = 1024u;
+        bad.dst_y = 120u;
+        bad.height = 16u; /* 136 * 1024 = 139264 > 131072 */
+        assert(nv9x_blit_2d(&dev, 100u, &bad) == -EINVAL);
+
+        /* Src pitch < 4, src row overflow, and src BO bounds overflow on SRCCOPY/STRETCH. */
+        bad.dst_y = 0u;
+        bad.height = 4u;
+        bad.src_handle = h_src;
+        bad.op_flags = NV9X_BLIT_OP_SRCCOPY;
+        bad.src_pitch = 2u;
+        assert(nv9x_blit_2d(&dev, 100u, &bad) == -EINVAL);
+
+        bad.src_pitch = 64u;
+        bad.src_x = 8u;
+        bad.width = 9u; /* (8 + 9) * 4 = 68 > 64 */
+        bad.op_flags = NV9X_BLIT_OP_SRCCOPY | NV9X_BLIT_OP_STRETCH;
+        assert(nv9x_blit_2d(&dev, 100u, &bad) == -EINVAL);
+
+        bad.src_x = 0u;
+        bad.width = 16u;
+        bad.src_pitch = 1024u;
+        bad.src_y = 60u;
+        bad.height = 8u; /* 68 * 1024 = 69632 > 65536 (h_src) */
+        bad.op_flags = NV9X_BLIT_OP_SRCCOPY;
+        assert(nv9x_blit_2d(&dev, 100u, &bad) == -EINVAL);
+
+        /* Confirm none of the rejected blits emitted any commands or bumped fence. */
+        assert(dev.mm->cmd_total_dwords == dwords_before);
+        assert(dev.mm->last_fence == fence_before);
+    }
 
     /* Unmap and free via IOCTL. */
     free_req.handle = h_src;
@@ -493,6 +560,7 @@ static void test_ce_dma_copy_and_2d_blit_pushbuf(void)
     assert(nv9x_bo_free(&dev, 200u, h_peer) == 0);
     assert(dev.vram_free_bytes == initial_free);
 
+    nv9x_mm_destroy(&dev);
     free(hw);
 }
 
@@ -550,6 +618,114 @@ static void test_vxd_pid_destroy_reclaims_bos_and_channels_without_touching_peer
     assert(dev.mm->va_leaf_count == 0u);
     assert(dev.vram_free_bytes == initial_free);
 
+    nv9x_mm_destroy(&dev);
+    free(hw);
+}
+
+static void test_buddy_node_reserve_prevents_leak(void)
+{
+    nv9x_mock_hw_t *hw = alloc_mock();
+    nv9x_device_t dev;
+    uint32_t handles[64];
+    uint32_t h_extra = 0u;
+    uint64_t va = 0ULL;
+    uint64_t off = 0ULL;
+    uint64_t initial_free;
+    uint32_t initial_nodes;
+    uint64_t free_before_fail;
+    uint32_t saved_free_node_count;
+    uint32_t i;
+
+    setup_rtx3080_mm(hw, &dev);
+    initial_free = dev.vram_free_bytes;
+    initial_nodes = dev.mm->free_node_count;
+
+    /* Fragment High VRAM with 64 adjacent 64 KB blocks, free odd slots to prevent coalescing. */
+    for (i = 0u; i < 64u; ++i) {
+        assert(nv9x_bo_alloc(&dev, 300u, NV9X_HEAP_VRAM_ONLY, 0x10000ULL, 0u,
+                             &handles[i], &va, &off) == 0);
+    }
+    for (i = 1u; i < 64u; i += 2u) {
+        assert(nv9x_bo_free(&dev, 300u, handles[i]) == 0);
+        handles[i] = 0u;
+    }
+    assert(dev.mm->live_buddy_allocs == 32u);
+
+    /*
+     * Simulate buddy node pool reaching the reserve floor (free_node_count == live_buddy_allocs):
+     * a new allocation must fail closed with -ENOMEM without mutating free_bytes, and freeing
+     * every live block afterwards must restore 100% of VRAM without leaking.
+     */
+    free_before_fail = dev.mm->heaps[NV9X_HEAP_VRAM_ONLY].free_bytes;
+    saved_free_node_count = dev.mm->free_node_count;
+    dev.mm->free_node_count = dev.mm->live_buddy_allocs;
+    assert(nv9x_bo_alloc(&dev, 300u, NV9X_HEAP_VRAM_ONLY, 0x10000ULL, 0u,
+                         &h_extra, &va, &off) == -ENOMEM);
+    assert(dev.mm->heaps[NV9X_HEAP_VRAM_ONLY].free_bytes == free_before_fail);
+    assert(dev.mm->live_buddy_allocs == 32u);
+    dev.mm->free_node_count = saved_free_node_count;
+
+    for (i = 0u; i < 64u; i += 2u) {
+        assert(nv9x_bo_free(&dev, 300u, handles[i]) == 0);
+    }
+    assert(dev.mm->live_buddy_allocs == 0u);
+    assert(dev.mm->free_node_count == initial_nodes);
+    assert(dev.vram_free_bytes == initial_free);
+
+    nv9x_mm_destroy(&dev);
+    free(hw);
+}
+
+static void test_mm_pool_exhaustion_returns_enospc_without_clobber(void)
+{
+    nv9x_mock_hw_t *hw = alloc_mock();
+    nv9x_device_t devs[5];
+    uint32_t h_canary = 0u;
+    uint64_t va_canary = 0ULL;
+    uint64_t off_canary = 0ULL;
+    uint64_t va_chk = 0ULL;
+    uint64_t off_chk = 0ULL;
+    uint64_t sz_chk = 0ULL;
+    uint32_t heap_chk = 0u;
+    nv9x_mm_t *ptrs[4];
+    uint32_t i;
+
+    nv9x_mock_hw_init(hw, 0x2206u, 0xFC000000ULL, 0xE0000000ULL,
+                      NV9X_BAR1_SIZE, RTX3080_VRAM_BYTES);
+    for (i = 0u; i < 5u; ++i) {
+        nv9x_vxd_init_device(&devs[i], &hw->ops);
+    }
+
+    for (i = 0u; i < 4u; ++i) {
+        assert(nv9x_mm_init(&devs[i], RTX3080_VRAM_BYTES, RTX3080_WPR2_LO) == 0);
+        assert(devs[i].mm != NULL);
+        ptrs[i] = devs[i].mm;
+    }
+    assert(nv9x_bo_alloc(&devs[0], 42u, NV9X_HEAP_BAR1_LOCKABLE, 0x10000ULL, 4096u,
+                         &h_canary, &va_canary, &off_canary) == 0);
+
+    /* 5th distinct live device must fail with -ENOSPC without clobbering slots 0..3. */
+    assert(nv9x_mm_init(&devs[4], RTX3080_VRAM_BYTES, RTX3080_WPR2_LO) == -ENOSPC);
+    assert(devs[4].mm == NULL);
+    for (i = 0u; i < 4u; ++i) {
+        assert(devs[i].mm == ptrs[i]);
+        assert(devs[i].mm->owner == &devs[i]);
+    }
+    assert(nv9x_bo_lookup(&devs[0], 42u, h_canary, &va_chk, &off_chk, &sz_chk, &heap_chk) == 0);
+    assert(va_chk == va_canary && off_chk == off_canary && sz_chk == 0x10000ULL);
+
+    /* Releasing slot 1 allows device 4 to initialize cleanly while slot 0 stays intact. */
+    nv9x_mm_destroy(&devs[1]);
+    assert(devs[1].mm == NULL);
+    assert(nv9x_mm_init(&devs[4], RTX3080_VRAM_BYTES, RTX3080_WPR2_LO) == 0);
+    assert(devs[4].mm == ptrs[1]);
+    assert(nv9x_bo_lookup(&devs[0], 42u, h_canary, &va_chk, &off_chk, &sz_chk, &heap_chk) == 0);
+    assert(va_chk == va_canary && off_chk == off_canary);
+
+    nv9x_mm_destroy(&devs[0]);
+    nv9x_mm_destroy(&devs[2]);
+    nv9x_mm_destroy(&devs[3]);
+    nv9x_mm_destroy(&devs[4]);
     free(hw);
 }
 
@@ -566,6 +742,8 @@ int main(void)
     test_cross_heap_overflow_returns_enomem_safely();
     test_ce_dma_copy_and_2d_blit_pushbuf();
     test_vxd_pid_destroy_reclaims_bos_and_channels_without_touching_peer_pid();
+    test_buddy_node_reserve_prevents_leak();
+    test_mm_pool_exhaustion_returns_enospc_without_clobber();
     test_allocator_metadata_footprint_under_8mb();
     printf("PASS: test_m1_vram_vmm\n");
     return 0;

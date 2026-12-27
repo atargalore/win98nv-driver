@@ -22,7 +22,6 @@
 
 /* Static pool kept well under 8 MB total even with 4 concurrent devices. */
 static nv9x_mm_t g_mm_pool[NV9X_MM_POOL_SLOTS];
-static uint32_t  g_mm_rr_slot = 0u;
 
 static uint64_t mm_round_up_pow2(uint64_t val)
 {
@@ -78,6 +77,9 @@ static uint16_t mm_node_alloc(nv9x_mm_t *mm)
     n->next = NV9X_MM_IDX_NONE;
     n->prev = NV9X_MM_IDX_NONE;
     n->in_use = 1u;
+    if (mm->free_node_count > 0u) {
+        mm->free_node_count -= 1u;
+    }
     return idx;
 }
 
@@ -92,18 +94,7 @@ static void mm_node_free(nv9x_mm_t *mm, uint16_t idx)
     n->in_use = 0u;
     n->next = mm->node_free_head;
     mm->node_free_head = idx;
-}
-
-static uint32_t mm_count_free_nodes(const nv9x_mm_t *mm, uint32_t limit)
-{
-    uint32_t cnt = 0u;
-    uint16_t cur = mm->node_free_head;
-
-    while (cur != NV9X_MM_IDX_NONE && cnt < limit) {
-        cur = mm->buddy_nodes[cur].next;
-        cnt += 1u;
-    }
-    return cnt;
+    mm->free_node_count += 1u;
 }
 
 static void mm_freelist_push(nv9x_mm_t *mm, nv9x_mm_heap_t *heap,
@@ -223,7 +214,11 @@ static int mm_buddy_alloc(nv9x_mm_t *mm, uint32_t heap_id,
     }
 
     splits_needed = k - (uint32_t)want_order;
-    if (mm_count_free_nodes(mm, splits_needed) < splits_needed) {
+    /*
+     * Guarantee every live buddy allocation can be re-inserted into the
+     * freelist even with zero coalescing on free (worst-case fragmentation).
+     */
+    if (mm->free_node_count < (splits_needed + mm->live_buddy_allocs + 1u)) {
         return -ENOMEM;
     }
 
@@ -248,6 +243,7 @@ static int mm_buddy_alloc(nv9x_mm_t *mm, uint32_t heap_id,
     }
 
     heap->free_bytes -= blk_size;
+    mm->live_buddy_allocs += 1u;
     *out_addr = addr;
     return 0;
 }
@@ -296,6 +292,9 @@ static void mm_buddy_free(nv9x_mm_t *mm, uint32_t heap_id,
         mm->buddy_nodes[new_idx].heap_id = (uint8_t)heap_id;
         mm_freelist_push(mm, heap, order, new_idx);
         heap->free_bytes += orig_size;
+        if (mm->live_buddy_allocs > 0u) {
+            mm->live_buddy_allocs -= 1u;
+        }
     }
 }
 
@@ -594,7 +593,6 @@ static int mm_record_cmd(nv9x_mm_t *mm, const uint32_t *words, uint32_t count)
 static nv9x_mm_t *mm_acquire_instance(nv9x_device_t *dev)
 {
     uint32_t i;
-    nv9x_mm_t *slot;
 
     if (dev->mm != NULL) {
         return dev->mm;
@@ -609,9 +607,22 @@ static nv9x_mm_t *mm_acquire_instance(nv9x_device_t *dev)
             return &g_mm_pool[i];
         }
     }
-    slot = &g_mm_pool[g_mm_rr_slot % NV9X_MM_POOL_SLOTS];
-    g_mm_rr_slot += 1u;
-    return slot;
+    return NULL;
+}
+
+void nv9x_mm_destroy(nv9x_device_t *dev)
+{
+    nv9x_mm_t *mm;
+
+    if (dev == NULL || dev->mm == NULL) {
+        return;
+    }
+    mm = dev->mm;
+    memset(mm, 0, sizeof(*mm));
+    dev->mm = NULL;
+    dev->vram_total_bytes = 0ULL;
+    dev->vram_free_bytes = 0ULL;
+    dev->wpr2_lo = 0ULL;
 }
 
 int nv9x_mm_init(nv9x_device_t *dev, uint64_t total_vram, uint64_t wpr2_lo)
@@ -627,6 +638,9 @@ int nv9x_mm_init(nv9x_device_t *dev, uint64_t total_vram, uint64_t wpr2_lo)
     }
 
     mm = mm_acquire_instance(dev);
+    if (mm == NULL) {
+        return -ENOSPC;
+    }
     memset(mm, 0, sizeof(*mm));
     mm->owner = dev;
     mm->total_vram = total_vram;
@@ -635,6 +649,7 @@ int nv9x_mm_init(nv9x_device_t *dev, uint64_t total_vram, uint64_t wpr2_lo)
 
     /* Link buddy node freelist. */
     mm->node_free_head = 0u;
+    mm->free_node_count = NV9X_MM_MAX_BUDDY_NODES;
     for (i = 0u; i < NV9X_MM_MAX_BUDDY_NODES; ++i) {
         mm->buddy_nodes[i].prev = NV9X_MM_IDX_NONE;
         mm->buddy_nodes[i].next = (i + 1u < NV9X_MM_MAX_BUDDY_NODES)
@@ -647,31 +662,31 @@ int nv9x_mm_init(nv9x_device_t *dev, uint64_t total_vram, uint64_t wpr2_lo)
                       NV9X_BAR1_SCANOUT_OFF, NV9X_BAR1_SCANOUT_SIZE,
                       NV9X_MM_PAGE_SHIFT_4K);
     if (rc != 0) {
-        return rc;
+        goto fail_release;
     }
     rc = mm_heap_seed(mm, NV9X_HEAP_BAR1_DOS,
                       NV9X_BAR1_DOS_OFF, NV9X_BAR1_DOS_SIZE,
                       NV9X_MM_PAGE_SHIFT_4K);
     if (rc != 0) {
-        return rc;
+        goto fail_release;
     }
     rc = mm_heap_seed(mm, NV9X_HEAP_BAR1_FLIP,
                       NV9X_BAR1_FLIP_OFF, NV9X_BAR1_FLIP_SIZE,
                       NV9X_MM_PAGE_SHIFT_4K);
     if (rc != 0) {
-        return rc;
+        goto fail_release;
     }
     rc = mm_heap_seed(mm, NV9X_HEAP_BAR1_LOCKABLE,
                       NV9X_BAR1_LOCKABLE_OFF, NV9X_BAR1_LOCKABLE_SIZE,
                       NV9X_MM_PAGE_SHIFT_4K);
     if (rc != 0) {
-        return rc;
+        goto fail_release;
     }
     rc = mm_heap_seed(mm, NV9X_HEAP_BAR1_UC,
                       NV9X_BAR1_UC_OFF, NV9X_BAR1_UC_SIZE,
                       NV9X_MM_PAGE_SHIFT_4K);
     if (rc != 0) {
-        return rc;
+        goto fail_release;
     }
 
     /* High VRAM strictly excludes WPR2 [wpr2_lo, total_vram) and aligns to 64 KB. */
@@ -688,7 +703,7 @@ int nv9x_mm_init(nv9x_device_t *dev, uint64_t total_vram, uint64_t wpr2_lo)
                       NV9X_HIGH_VRAM_OFF, high_size,
                       NV9X_MM_PAGE_SHIFT_64K);
     if (rc != 0) {
-        return rc;
+        goto fail_release;
     }
 
     /* Coherent system GART virtual aperture (does not consume VRAM). */
@@ -696,7 +711,7 @@ int nv9x_mm_init(nv9x_device_t *dev, uint64_t total_vram, uint64_t wpr2_lo)
                       0ULL, NV9X_GART_APERTURE_SIZE,
                       NV9X_MM_PAGE_SHIFT_4K);
     if (rc != 0) {
-        return rc;
+        goto fail_release;
     }
 
     dev->mm = mm;
@@ -707,6 +722,11 @@ int nv9x_mm_init(nv9x_device_t *dev, uint64_t total_vram, uint64_t wpr2_lo)
                          (unsigned long long)wpr2_lo,
                          (uint32_t)(dev->vram_free_bytes >> 20));
     return 0;
+
+fail_release:
+    memset(mm, 0, sizeof(*mm));
+    dev->mm = NULL;
+    return rc;
 }
 
 int nv9x_bo_alloc(nv9x_device_t *dev, uint32_t pid, uint32_t heap,
@@ -1017,12 +1037,14 @@ int nv9x_blit_2d(nv9x_device_t *dev, uint32_t pid,
     uint32_t pb_buf[48];
     uint32_t dst_fmt[2];
     uint32_t dst_geom[5];
+    uint64_t dst_end_x;
+    uint64_t dst_end_y;
     uint32_t dst_w;
     uint32_t dst_h;
     int rc;
 
     if (dev == NULL || req == NULL || req->width == 0u || req->height == 0u ||
-        req->dst_pitch == 0u) {
+        req->dst_pitch < 4u) {
         return -EINVAL;
     }
     if (dev->mm == NULL) {
@@ -1034,10 +1056,10 @@ int nv9x_blit_2d(nv9x_device_t *dev, uint32_t pid,
     }
 
     op = req->op_flags & NV9X_BLIT_OP_ROP_MASK;
+    /* FERMI_TWOD_A (0x902D) only exposes a source color-key register; DSTCOLORKEY returns -ENOSYS. */
     if (op != NV9X_BLIT_OP_PATCOPY &&
         op != NV9X_BLIT_OP_SRCCOPY &&
-        op != NV9X_BLIT_OP_SRCCOLORKEY &&
-        op != NV9X_BLIT_OP_DSTCOLORKEY) {
+        op != NV9X_BLIT_OP_SRCCOLORKEY) {
         return -ENOSYS;
     }
 
@@ -1046,8 +1068,15 @@ int nv9x_blit_2d(nv9x_device_t *dev, uint32_t pid,
         return rc;
     }
 
-    dst_w = req->dst_x + req->width;
-    dst_h = req->dst_y + req->height;
+    dst_end_x = (uint64_t)req->dst_x + (uint64_t)req->width;
+    dst_end_y = (uint64_t)req->dst_y + (uint64_t)req->height;
+    if (dst_end_x > ((uint64_t)req->dst_pitch / 4ULL) ||
+        dst_end_y > (dst->size / (uint64_t)req->dst_pitch)) {
+        return -EINVAL;
+    }
+
+    dst_w = (uint32_t)dst_end_x;
+    dst_h = (uint32_t)dst_end_y;
     dst_fmt[0] = NV902D_FMT_A8R8G8B8;
     dst_fmt[1] = NV902D_LAYOUT_PITCH;
     dst_geom[0] = req->dst_pitch;
@@ -1094,9 +1123,11 @@ int nv9x_blit_2d(nv9x_device_t *dev, uint32_t pid,
         uint32_t src_geom[5];
         uint32_t pfm[12];
         uint32_t ckey[3];
+        uint64_t src_end_x;
+        uint64_t src_end_y;
         uint32_t sample_mode;
 
-        if (req->src_pitch == 0u ||
+        if (req->src_pitch < 4u ||
             req->src_x > (0xFFFFFFFFu - req->width) ||
             req->src_y > (0xFFFFFFFFu - req->height)) {
             return -EINVAL;
@@ -1106,11 +1137,18 @@ int nv9x_blit_2d(nv9x_device_t *dev, uint32_t pid,
             return rc;
         }
 
+        src_end_x = (uint64_t)req->src_x + (uint64_t)req->width;
+        src_end_y = (uint64_t)req->src_y + (uint64_t)req->height;
+        if (src_end_x > ((uint64_t)req->src_pitch / 4ULL) ||
+            src_end_y > (src->size / (uint64_t)req->src_pitch)) {
+            return -EINVAL;
+        }
+
         src_fmt[0] = NV902D_FMT_A8R8G8B8;
         src_fmt[1] = NV902D_LAYOUT_PITCH;
         src_geom[0] = req->src_pitch;
-        src_geom[1] = req->src_x + req->width;
-        src_geom[2] = req->src_y + req->height;
+        src_geom[1] = (uint32_t)src_end_x;
+        src_geom[2] = (uint32_t)src_end_y;
         src_geom[3] = (uint32_t)(src->gpu_va >> 32);
         src_geom[4] = (uint32_t)(src->gpu_va & 0xFFFFFFFFu);
 
@@ -1121,11 +1159,7 @@ int nv9x_blit_2d(nv9x_device_t *dev, uint32_t pid,
             return -EIO;
         }
 
-        if (op == NV9X_BLIT_OP_SRCCOLORKEY || op == NV9X_BLIT_OP_DSTCOLORKEY) {
-            /*
-             * Note: FERMI_TWOD_A (0x902D) exposes a single source color-key
-             * register; DSTCOLORKEY records the key here for Task 9+ follow-up.
-             */
+        if (op == NV9X_BLIT_OP_SRCCOLORKEY) {
             ckey[0] = NV902D_COLOR_KEY_FMT_A8R8G8B8;
             ckey[1] = req->rop_or_color;
             ckey[2] = 1u;
