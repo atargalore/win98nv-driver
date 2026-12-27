@@ -142,8 +142,31 @@ $(DIST_DIR)/NV9X.INF: inf/nv9x.inf | dist-dir
 $(DIST_DIR)/INSTALL.BAT: inf/install.bat | dist-dir
 	cp $< $@
 
-m2: m1
-	@echo "[m2] Milestone 2 target placeholder (VBEAF.DRV added in Task 8)."
+VBEAF_OBJS := $(OW_OBJ_DIR)/vbeaf_hdr.obj $(OW_OBJ_DIR)/vbeaf_drv.obj
+VBEAF_CFLAGS := -3s -s -zl -wx -fpc -i=$(WATCOM)/h -i=include -i=src/vxd -i=src/dos
+
+$(OW_OBJ_DIR)/vbeaf_hdr.obj: src/dos/vbeaf_hdr.asm | $(OW_OBJ_DIR)
+	$(NASM) -f obj -o $@ $<
+
+$(OW_OBJ_DIR)/vbeaf_drv.obj: src/dos/vbeaf_drv.c src/dos/vbeaf_drv.h include/nv9x_abi.h include/nv9x_pci_ids.h include/nv9x_pushbuf.h src/vxd/vxd_platform.h | $(OW_OBJ_DIR)
+	$(WCC386) $(VBEAF_CFLAGS) -fo=$@ $<
+
+$(DIST_DIR)/VBEAF.DRV: $(VBEAF_OBJS) | dist-dir
+	@printf '%s\n' \
+		'format raw bin' \
+		'name $@' \
+		'option nodefaultlibs' \
+		'option offset=0' \
+		'option start=nv9x_vbeaf_hdr_start' \
+		'option map=$(OW_OBJ_DIR)/vbeaf_drv.map' \
+		'order clname CODE segment _HDR segment _TEXT clname DATA segment _DATA segment CONST segment CONST2 clname BSS segment _BSS' \
+		> $(OW_OBJ_DIR)/vbeaf_drv.lnk
+	@for obj in $(VBEAF_OBJS); do echo "file $$obj" >> $(OW_OBJ_DIR)/vbeaf_drv.lnk; done
+	$(WLINK) @$(OW_OBJ_DIR)/vbeaf_drv.lnk
+	@python3 -c 'import struct, sys; p = sys.argv[1]; d = bytearray(open(p, "rb").read()); d[0xE0:0xE4] = b"\0\0\0\0"; s = sum(struct.unpack_from("<80I", d, 0)) & 0xFFFFFFFF; struct.pack_into("<I", d, 0xE0, (-s) & 0xFFFFFFFF); open(p, "wb").write(d)' $@
+
+m2: m1 $(DIST_DIR)/VBEAF.DRV
+	@echo "[m2] Built VBEAF.DRV under $(DIST_DIR)."
 
 m3: m1
 	@echo "[m3] Milestone 3 target placeholder (NVDD32.DLL added in Task 12)."

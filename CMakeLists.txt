@@ -118,4 +118,18 @@ if(NV9X_BUILD_TESTS AND NOT CMAKE_CROSSCOMPILING)
     )
     target_link_libraries(test_m2_vbe30 PRIVATE nv9x_vxd_core nv9x_mock_hw)
     add_test(NAME test_m2_vbe30 COMMAND test_m2_vbe30)
+
+    add_executable(test_m2_vbeaf
+        tests/test_m2_vbeaf.c
+        src/dos/vbeaf_drv.c
+    )
+    target_include_directories(test_m2_vbeaf PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/dos
+    )
+    target_compile_definitions(test_m2_vbeaf PRIVATE
+        NV9X_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
+        NV9X_VBEAF_HOST=1
+    )
+    target_link_libraries(test_m2_vbeaf PRIVATE nv9x_vxd_core nv9x_mock_hw)
+    add_test(NAME test_m2_vbeaf COMMAND test_m2_vbeaf)
 endif()
