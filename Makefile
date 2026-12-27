@@ -2,6 +2,7 @@ BUILD_DIR     ?= build
 DIST_DIR      ?= dist/nv9x
 WATCOM        ?= /home/antigravity/.local/opt/watcom
 MINGW_CC      ?= i686-w64-mingw32-gcc
+MINGW_STRIP   ?= i686-w64-mingw32-strip
 MINGW_WINDRES ?= i686-w64-mingw32-windres
 NASM          ?= nasm
 
@@ -177,14 +178,15 @@ DD32_SRCS := \
 	src/dd32/sm8x_encode.c
 
 DD32_CFLAGS := -std=c11 -O2 -Wall -Wextra -Werror -Iinclude -Isrc/dd32
-DD32_LDFLAGS := -shared -static-libgcc -Wl,--image-base,0xB0000000,--enable-stdcall-fixup,--kill-at
+DD32_LDFLAGS := -shared -static-libgcc -Wl,--image-base,0xB0000000,--disable-dynamicbase,--enable-stdcall-fixup,--kill-at
 
 $(DIST_DIR)/NVDD32.DLL: $(DD32_SRCS) src/dd32/nvdd32.def host | dist-dir
 	$(MINGW_CC) $(DD32_CFLAGS) $(DD32_SRCS) src/dd32/nvdd32.def -o $@ $(DD32_LDFLAGS)
+	$(MINGW_STRIP) --strip-debug $@
 	$(BUILD_DIR)/tools/makeshared $@
 
 m3: host m1 $(DIST_DIR)/NVDD32.DLL
-	@echo "[m3] Built NVDD32.DLL under $(DIST_DIR) (ImageBase 0xB0000000, shared sections)."
+	@echo "[m3] Built NVDD32.DLL under $(DIST_DIR) (ImageBase 0xB0000000, shared .text/.nvshrd)."
 
 GLIDE_SHARED_SRCS := \
 	src/common/nv9x_config.c \

@@ -164,7 +164,9 @@ ctrl_destroy_pid:
 
 ctrl_ioctl:
         test    esi, esi
-        jz      ctrl_ioctl_fail
+        jz      ctrl_ioctl_null
+        ; TODO(win98-bringup): translate DIOC_VMHandle into a real Win98 process
+        ; handle/PID token via VMM Get_Cur_Thread_Handle before multi-process Win32 bring-up.
         push    DWORD PTR [esi+DIOC_lpcbBytesReturned]
         push    DWORD PTR [esi+DIOC_cbOutBuffer]
         push    DWORD PTR [esi+DIOC_lpvOutBuffer]
@@ -179,6 +181,10 @@ ctrl_ioctl:
         jz      ctrl_ok
 ctrl_ioctl_fail:
         neg     eax
+        stc
+        ret
+ctrl_ioctl_null:
+        mov     eax, 87                 ; Win32 ERROR_INVALID_PARAMETER
         stc
         ret
 nv9x_vxd_control_proc ENDP

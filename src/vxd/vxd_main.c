@@ -8,6 +8,9 @@
 
 #include <string.h>
 
+/* Matches g_nv9x_dev_storage (1024 bytes) in src/vxd/vxd_entry.asm. */
+NV9X_STATIC_ASSERT(sizeof(nv9x_device_t) <= 1024u, "nv9x_device_t must fit g_nv9x_dev_storage");
+
 void nv9x_vxd_init_device(nv9x_device_t *dev, const nv9x_vxd_ops_t *ops)
 {
     if (dev == NULL) {

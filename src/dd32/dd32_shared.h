@@ -24,6 +24,12 @@
 extern "C" {
 #endif
 
+#if defined(_WIN32) && (defined(__GNUC__) || defined(__clang__))
+#define NV9X_DD32_SHARED_DATA __attribute__((section(".nvshrd")))
+#else
+#define NV9X_DD32_SHARED_DATA
+#endif
+
 /* DirectDraw HRESULT return codes. */
 #define NV9X_DD_OK                      0x00000000u
 #define NV9X_DDERR_GENERIC              0x80004005u

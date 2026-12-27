@@ -392,9 +392,10 @@ static void test_gsp_corrupt_or_wrong_version_fw_frees_all_pages_and_fails_close
     free(hw);
 }
 
-static void push_raw_msgq_frame(nv9x_mock_hw_t *hw, nv9x_gsp_state_t *gsp,
-                                uint32_t fn, uint32_t seq, uint32_t result,
-                                const uint8_t *data, uint32_t data_len)
+static void push_raw_msgq_frame_spare(nv9x_mock_hw_t *hw, nv9x_gsp_state_t *gsp,
+                                      uint32_t fn, uint32_t seq, uint32_t result,
+                                      uint32_t spare, const uint8_t *data,
+                                      uint32_t data_len)
 {
     uint32_t slot = hw->gsp_msgq_tx_head % NV9X_GSP_MSGQ_NUM_PAGES;
     uint8_t *page = gsp->msgq[slot];
@@ -412,7 +413,7 @@ static void push_raw_msgq_frame(nv9x_mock_hw_t *hw, nv9x_gsp_state_t *gsp,
     elem->rpc.function = fn;
     elem->rpc.rpc_result = result;
     elem->rpc.sequence = seq;
-    elem->rpc.spare = 0u;
+    elem->rpc.spare = spare;
     if (data != NULL && data_len > 0u) {
         memcpy(page + sizeof(*elem), data, data_len);
     }
@@ -426,6 +427,13 @@ static void push_raw_msgq_frame(nv9x_mock_hw_t *hw, nv9x_gsp_state_t *gsp,
     elem->checksum = 0u - sum;
     hw->gsp_msgq_tx_head = (slot + 1u) % NV9X_GSP_MSGQ_NUM_PAGES;
     hw->gsp_queue_head[1] = hw->gsp_msgq_tx_head;
+}
+
+static void push_raw_msgq_frame(nv9x_mock_hw_t *hw, nv9x_gsp_state_t *gsp,
+                                uint32_t fn, uint32_t seq, uint32_t result,
+                                const uint8_t *data, uint32_t data_len)
+{
+    push_raw_msgq_frame_spare(hw, gsp, fn, seq, result, 0u, data, data_len);
 }
 
 static void test_rpc_oversized_nocat_and_stale_frame_do_not_poison_reply(void)
@@ -1012,18 +1020,114 @@ static void test_warm_dos_unload_watchdog_1500ms_fallback(void)
     free(hw);
 }
 
+static void test_rpc_continuation_offset_overflow_rejected(void)
+{
+    nv9x_mock_hw_t *hw = alloc_mock();
+    nv9x_device_t dev;
+    size_t fw_size = 0u;
+    uint8_t *fw;
+    uint8_t first_chunk[16];
+    uint8_t cont_chunk[16];
+    uint8_t rsp[128];
+    uint32_t rsp_len = (uint32_t)sizeof(rsp);
+    uint32_t next_seq;
+    int rc;
+
+    fw = build_synth_gsp_elf(64u * 1024u, "570.144", 1, &fw_size, NULL, NULL);
+    memset(first_chunk, 0x11, sizeof(first_chunk));
+    memset(cont_chunk, 0x22, sizeof(cont_chunk));
+    memset(rsp, 0, sizeof(rsp));
+
+    nv9x_mock_hw_init(hw, 0x2206u, 0xFC000000ULL, 0xE0000000ULL,
+                      NV9X_BAR1_SIZE, RTX3080_VRAM_BYTES);
+    nv9x_mock_hw_install_vbios_fwsec(hw, NV9X_FRTS_DEFAULT_SIZE_4K);
+    assert(nv9x_mock_hw_register_file(hw, TEST_FW_PATH, fw, fw_size) == 0);
+
+    nv9x_vxd_init_device(&dev, &hw->ops);
+    assert(nv9x_vxd_init_to_stage(&dev, 5u) == 0);
+
+    next_seq = (dev.gsp->rpc_seq == 0u) ? 1u : dev.gsp->rpc_seq;
+    hw->gsp_rpc_echo_fn = 0xFFFFFFFFu;
+    /* First frame expects 128 bytes total; continuation frame offset 0xFFFFFFF8 + 16 wraps 32-bit. */
+    push_raw_msgq_frame_spare(hw, dev.gsp, 0x00000098u, next_seq, 0u,
+                              128u, first_chunk, (uint32_t)sizeof(first_chunk));
+    push_raw_msgq_frame_spare(hw, dev.gsp, NV9X_RPC_FN_CONTINUATION_RECORD, next_seq, 0u,
+                              0xFFFFFFF8u, cont_chunk, (uint32_t)sizeof(cont_chunk));
+
+    rc = nv9x_gsp_rpc_call(&dev, 0x00000098u, NULL, 0u, rsp, &rsp_len);
+    assert(rc == -ENOSPC);
+    assert(rsp_len == 16u);
+
+    nv9x_gsp_destroy(&dev);
+    nv9x_mm_destroy(&dev);
+    free(fw);
+    free(hw);
+}
+
+static uint32_t flr_expire_pci_read32(void *ctx, uint8_t bus, uint8_t dev, uint8_t fn, uint16_t off)
+{
+    uint32_t v = g_flr.orig_pci_read32(ctx, bus, dev, fn, off);
+    if (off == 0x68u) {
+        /* Advance clock past warm-unload deadline right before DEVCTL.FLR check. */
+        g_flr.hw->clock_ms = 5000ULL;
+    }
+    return v;
+}
+
+static void test_warm_unload_skips_flr_when_deadline_expired(void)
+{
+    nv9x_mock_hw_t *hw = alloc_mock();
+    nv9x_device_t dev;
+    size_t fw_size = 0u;
+    uint8_t *fw;
+    int rc;
+
+    fw = build_synth_gsp_elf(64u * 1024u, "570.144", 1, &fw_size, NULL, NULL);
+    nv9x_mock_hw_init(hw, 0x2206u, 0xFC000000ULL, 0xE0000000ULL,
+                      NV9X_BAR1_SIZE, RTX3080_VRAM_BYTES);
+    nv9x_mock_hw_install_vbios_fwsec(hw, NV9X_FRTS_DEFAULT_SIZE_4K);
+    setup_flr_cap(hw);
+    hw->clock_step_ms = 25u;
+    nv9x_mock_hw_set_unload_behavior(hw, 100u, 0u);
+    assert(nv9x_mock_hw_register_file(hw, TEST_FW_PATH, fw, fw_size) == 0);
+
+    nv9x_vxd_init_device(&dev, &hw->ops);
+    assert(nv9x_vxd_init_to_stage(&dev, 5u) == 0);
+
+    memset(&g_flr, 0, sizeof(g_flr));
+    g_flr.hw = hw;
+    g_flr.orig_pci_read32 = hw->ops.pci_read32;
+    g_flr.orig_pci_write32 = hw->ops.pci_write32;
+    g_flr.orig_io_out8 = hw->ops.io_out8;
+    hw->ops.pci_read32 = flr_expire_pci_read32;
+    hw->ops.pci_write32 = flr_pci_write32;
+    hw->ops.io_out8 = flr_io_out8;
+
+    rc = nv9x_gsp_warm_unload(&dev, 1500u);
+    assert(rc == -ETIMEDOUT);
+    assert(g_flr.flr_triggered == 0u);
+    assert(g_flr.vga_seq == 0u);
+
+    nv9x_gsp_destroy(&dev);
+    nv9x_mm_destroy(&dev);
+    free(fw);
+    free(hw);
+}
+
 int main(void)
 {
     test_radix3_48mb_uses_only_4kb_pagefixed_and_frees_on_init_done();
     test_gsp_corrupt_or_wrong_version_fw_frees_all_pages_and_fails_closed();
     test_gsp_rpc_chunks_messages_over_4kb();
     test_rpc_oversized_nocat_and_stale_frame_do_not_poison_reply();
+    test_rpc_continuation_offset_overflow_rejected();
     test_gsp_init_done_poll_cap_returns_timedout_not_success();
     test_warm_unload_sub_ms_clock_exceeds_2000_iters_without_early_abort();
     test_bringup_stage_3_and_4_resume_to_5();
     test_chan_ioctls_and_pid_isolation();
     test_warm_dos_unload_watchdog_1500ms_fallback();
     test_warm_unload_pcie_flr_waits_and_restores_config_before_vga();
+    test_warm_unload_skips_flr_when_deadline_expired();
     printf("test_m1_gsp_rpc: PASS\n");
     return 0;
 }

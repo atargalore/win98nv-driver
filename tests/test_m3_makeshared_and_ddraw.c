@@ -242,17 +242,16 @@ static void test_makeshared_sets_shared_flag_and_checksum(void)
     after = read_file(path_even, &after_sz);
     assert(after != NULL && after_sz == sz);
 
-    /* .text, .data, .bss, .nvshrd must have IMAGE_SCN_MEM_SHARED set with original flags preserved. */
-    for (i = 0u; i < 4u; ++i) {
+    /* Only .text (0) and .nvshrd (3) must have IMAGE_SCN_MEM_SHARED set with original flags preserved. */
+    for (i = 0u; i < 8u; ++i) {
         uint32_t before_c = rd_le32(orig + sec_off + (i * 40u) + 36u);
         uint32_t after_c = rd_le32(after + sec_off + (i * 40u) + 36u);
-        assert(after_c == (before_c | IMAGE_SCN_MEM_SHARED));
-    }
-    /* .reloc, .rsrc, .edata, .idata must remain untouched. */
-    for (i = 4u; i < 8u; ++i) {
-        uint32_t before_c = rd_le32(orig + sec_off + (i * 40u) + 36u);
-        uint32_t after_c = rd_le32(after + sec_off + (i * 40u) + 36u);
-        assert(after_c == before_c);
+        if (i == 0u || i == 3u) {
+            assert(after_c == (before_c | IMAGE_SCN_MEM_SHARED));
+        } else {
+            assert(after_c == before_c);
+            assert((after_c & IMAGE_SCN_MEM_SHARED) == 0u);
+        }
     }
 
     expected_chk = compute_pe_checksum(after, after_sz, chk_off);
@@ -337,6 +336,17 @@ static void test_makeshared_rejects_bad_image_base_and_malformed_pe(void)
     /* Out-of-bounds section raw data. */
     buf = build_synthetic_pe32(0xB0000000u, 0x010Bu, 0u, &sz, &sec_off, &chk_off);
     wr_le32(buf + sec_off + 20u, (uint32_t)sz + 0x200u);
+    write_file(path, buf, sz);
+    assert(run_makeshared(path) != 0);
+    after = read_file(path, &after_sz);
+    assert(after != NULL && after_sz == sz && memcmp(buf, after, sz) == 0);
+    free(buf);
+    free(after);
+
+    /* Missing required .nvshrd section must fail closed without mutation. */
+    buf = build_synthetic_pe32(0xB0000000u, 0x010Bu, 0u, &sz, &sec_off, &chk_off);
+    memset(buf + sec_off + (3u * 40u), 0, 8u);
+    memcpy(buf + sec_off + (3u * 40u), ".other", 6u);
     write_file(path, buf, sz);
     assert(run_makeshared(path) != 0);
     after = read_file(path, &after_sz);

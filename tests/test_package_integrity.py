@@ -89,6 +89,7 @@ def parse_pe_info(path: str) -> dict:
     opt_off = pe_off + 24
     opt_magic = struct.unpack_from("<H", data, opt_off)[0]
     image_base = struct.unpack_from("<I", data, opt_off + 28)[0]
+    dll_characteristics = struct.unpack_from("<H", data, opt_off + 70)[0]
     sec_off = opt_off + opt_size
     sections = []
     for i in range(num_secs):
@@ -149,6 +150,7 @@ def parse_pe_info(path: str) -> dict:
         "machine": machine,
         "opt_magic": opt_magic,
         "image_base": image_base,
+        "dll_characteristics": dll_characteristics,
         "sections": sections,
         "exports": exports,
         "imports": imports,
@@ -237,15 +239,28 @@ class TestPackageIntegrity(unittest.TestCase):
                 self.assertEqual(f1.read(), f2.read())
 
     def test_pe_dll_and_cpl_exports_imports_and_flags(self) -> None:
-        # NVDD32.DLL: ImageBase 0xB0000000, shared section, zero WineD3D imports.
+        # NVDD32.DLL: ImageBase 0xB0000000, DYNAMIC_BASE cleared, .text/.nvshrd SHARED,
+        # CRT .data/.bss unshared, zero .debug_* sections, zero WineD3D imports.
         nvdd = parse_pe_info(os.path.join(DIST_DIR, "NVDD32.DLL"))
         self.assertEqual(nvdd["machine"], 0x014C)
         self.assertEqual(nvdd["opt_magic"], 0x010B)
         self.assertEqual(nvdd["image_base"], 0xB0000000)
-        self.assertTrue(
-            any((chars & 0x10000000) != 0 for *_, chars in nvdd["sections"]),
-            "NVDD32.DLL missing IMAGE_SCN_MEM_SHARED section",
+        self.assertEqual(
+            nvdd["dll_characteristics"] & 0x0040,
+            0,
+            "NVDD32.DLL must have DYNAMIC_BASE cleared",
         )
+        sec_map = {name: chars for name, *_, chars in nvdd["sections"]}
+        self.assertIn(".text", sec_map)
+        self.assertIn(".nvshrd", sec_map)
+        self.assertIn(".data", sec_map)
+        self.assertIn(".bss", sec_map)
+        self.assertNotEqual(sec_map[".text"] & 0x10000000, 0, ".text must be SHARED")
+        self.assertNotEqual(sec_map[".nvshrd"] & 0x10000000, 0, ".nvshrd must be SHARED")
+        self.assertEqual(sec_map[".data"] & 0x10000000, 0, ".data must NOT be SHARED")
+        self.assertEqual(sec_map[".bss"] & 0x10000000, 0, ".bss must NOT be SHARED")
+        debug_secs = [name for name in sec_map if name.startswith(".debug")]
+        self.assertEqual(debug_secs, [], f"NVDD32.DLL contains unstripped debug sections: {debug_secs}")
         for imp in nvdd["imports"]:
             self.assertNotIn("wined3d", imp.lower())
 

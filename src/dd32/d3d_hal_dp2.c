@@ -3128,12 +3128,13 @@ typedef struct nv9x_win_proc_slot {
 } nv9x_win_proc_slot_t;
 
 /*
- * Because .data/.bss are marked IMAGE_SCN_MEM_SHARED for Win98SE arena
- * residency at 0xB0000000, store zero Win32 HANDLEs or CRITICAL_SECTIONs
- * here. Use an atomic spinlock and key every context strictly by PID.
+ * Only this explicit .nvshrd section is marked IMAGE_SCN_MEM_SHARED for
+ * Win98SE arena residency at 0xB0000000 (keeping MinGW CRT .data/.bss
+ * private per process). Store zero Win32 HANDLEs or CRITICAL_SECTIONs
+ * here; use an atomic spinlock and key every context strictly by PID.
  */
-static volatile unsigned char g_nvdd32_proc_spin = 0u;
-static nv9x_win_proc_slot_t   g_nvdd32_procs[NV9X_DD32_MAX_PID_HANDLES];
+static NV9X_DD32_SHARED_DATA volatile unsigned char g_nvdd32_proc_spin = 0u;
+static NV9X_DD32_SHARED_DATA nv9x_win_proc_slot_t   g_nvdd32_procs[NV9X_DD32_MAX_PID_HANDLES] = { { 0 } };
 
 static void win32_spin_lock(volatile unsigned char *lock)
 {

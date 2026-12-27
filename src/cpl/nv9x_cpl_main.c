@@ -633,6 +633,7 @@ static INT_PTR CALLBACK nv9x_page_dlg_proc(HWND hwnd, UINT msg, WPARAM wp, LPARA
                 return TRUE;
             }
             if (id == IDC_NV9X_RESET_COLOR && code == BN_CLICKED) {
+                read_page_from_ui(hwnd, desc);
                 desc->sheet->cfg.brightness_milli = 1000u;
                 desc->sheet->cfg.contrast_milli = 1000u;
                 desc->sheet->cfg.gamma_milli = 1000u;
@@ -673,12 +674,13 @@ static void nv9x_sheet_release(nv9x_cpl_sheet_t *sheet, uintptr_t dedup_key)
     if (sheet != NULL && sheet->refcount > 0) {
         sheet->refcount -= 1;
         if (sheet->refcount == 0) {
-            if (sheet->holds_module_lock != 0u) {
-                sheet->holds_module_lock = 0u;
-                (void)InterlockedDecrement(&g_com_objects);
-            }
+            uint32_t holds_lock = sheet->holds_module_lock;
+            sheet->holds_module_lock = 0u;
             nv9x_cpl_dedup_release(dedup_key);
             free(sheet);
+            if (holds_lock != 0u) {
+                (void)InterlockedDecrement(&g_com_objects);
+            }
         }
     }
 }

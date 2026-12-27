@@ -105,6 +105,10 @@ Attach `C:\NV9XBOOT.LOG` for every hardware run.
 | Legacy VRAM cap | `ReportedVramMB=64` / `128` / `512` | No signed-32-bit VRAM overflow in 1996–2002 games | [ ] |
 | Early DX5/DX6 UI alignment | `AltTexelCenter=1` | 2D HUD overlays & fonts align cleanly without 0.5-texel shift | [ ] |
 
+> **Deferred Bare-Metal ABI Bring-Up Items:**
+> - `src/vxd/vxd_entry.asm`: map `DIOC_VMHandle` (Win98 VM handle) to a real Win98 process handle/PID token via VMM for multi-process Win32 isolation.
+> - `nv9x_d3d_get_driver_info`: replace the preliminary `nv9x_d3d_caps_t` payload with the exact Win98 `D3DHAL_D3DEXTENDEDCAPS` struct layout and add `GUID_GetDriverInfo2` (`D3DCAPS8`) for stock `D3D8.DLL`.
+
 ---
 
 ## 6. DOS-in-Windows 98 SE (MiniVDD, VBE 1.2–3.0, `VBEAF.DRV`, `GLIDE2X.OVL`)

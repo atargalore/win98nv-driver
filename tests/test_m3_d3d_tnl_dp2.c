@@ -1067,7 +1067,6 @@ static void test_nvdd32_dll_pe_integrity(void)
     uint16_t num_secs, opt_size, opt_magic, i;
     uint32_t image_base, stored_chk, calc_chk;
     int saw_text_shared = 0;
-    int saw_data_shared = 0;
     int saw_hal_init = 0;
     int saw_get_drv_info = 0;
 
@@ -1102,6 +1101,13 @@ static void test_nvdd32_dll_pe_integrity(void)
     calc_chk = compute_pe_checksum(buf, size, chk_off);
     assert(stored_chk != 0u && stored_chk == calc_chk);
 
+    uint16_t dll_chars = rd_le16(buf + opt_off + 70u);
+    int saw_nvshrd_shared = 0;
+    int saw_data = 0;
+    int saw_bss = 0;
+
+    assert((dll_chars & 0x0040u) == 0u); /* DYNAMIC_BASE cleared */
+
     sec_off = opt_off + (uint32_t)opt_size;
     assert(sec_off + ((uint32_t)num_secs * 40u) <= size);
     for (i = 0u; i < num_secs; ++i) {
@@ -1110,15 +1116,23 @@ static void test_nvdd32_dll_pe_integrity(void)
         uint32_t chars = rd_le32(sec + 36u);
         memcpy(name, sec, 8u);
         name[8] = '\0';
+        assert(strncmp(name, ".debug", 6u) != 0);
         if (strcmp(name, ".text") == 0) {
             assert((chars & IMAGE_SCN_MEM_SHARED) != 0u);
             saw_text_shared = 1;
-        } else if (strcmp(name, ".data") == 0) {
+        } else if (strcmp(name, ".nvshrd") == 0) {
             assert((chars & IMAGE_SCN_MEM_SHARED) != 0u);
-            saw_data_shared = 1;
+            saw_nvshrd_shared = 1;
+        } else if (strcmp(name, ".data") == 0) {
+            assert((chars & IMAGE_SCN_MEM_SHARED) == 0u);
+            saw_data = 1;
+        } else if (strcmp(name, ".bss") == 0) {
+            assert((chars & IMAGE_SCN_MEM_SHARED) == 0u);
+            saw_bss = 1;
         }
     }
-    assert(saw_text_shared == 1 && saw_data_shared == 1);
+    assert(saw_text_shared == 1 && saw_nvshrd_shared == 1 &&
+           saw_data == 1 && saw_bss == 1);
 
     /* Parse Export Directory (DataDirectory[0] at opt_off + 96). */
     {

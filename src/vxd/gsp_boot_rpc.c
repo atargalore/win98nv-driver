@@ -486,6 +486,10 @@ static int gsp_rpc_call_deadline(nv9x_device_t *dev, uint32_t fn,
                 overflow = 1;
             }
             gsp_msgq_consume_frame(dev, gsp);
+            if (flen > (0xFFFFFFFFu - cont_off)) {
+                overflow = 1;
+                break;
+            }
             if (cont_off + flen > got_total) {
                 got_total = cont_off + flen;
             }
@@ -1069,6 +1073,14 @@ static int gsp_try_pcie_flr(nv9x_device_t *dev, uint64_t deadline_ms)
                                         dev->pci_fn, NV9X_PCI_REG_IRQ_LINE);
             devctl = ops->pci_read32(ops->ctx, dev->pci_bus, dev->pci_dev,
                                      dev->pci_fn, (uint16_t)(ptr + 0x08u));
+
+            /* Never trigger FLR with a 0 ms settle wait after the deadline expired. */
+            flr_start_ms = gsp_now_ms(dev);
+            if (ops->now_ms != NULL && flr_start_ms >= deadline_ms) {
+                (void)nv9x_log_write(dev, "EXIT",
+                                     "skipping PCIe FLR: warm-unload deadline expired");
+                return -ETIMEDOUT;
+            }
 
             /* Trigger DEVCTL.FLR (bit 15). */
             ops->pci_write32(ops->ctx, dev->pci_bus, dev->pci_dev, dev->pci_fn,

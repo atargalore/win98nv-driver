@@ -35,12 +35,12 @@ typedef struct nv9x_table_guard {
     int                       use_hooks;
 } nv9x_table_guard_t;
 
-static nv9x_dd32_vxd_transport_t g_vxd_transport;
-static nv9x_pid_handle_entry_t   g_pid_handles[NV9X_DD32_MAX_PID_HANDLES];
+static NV9X_DD32_SHARED_DATA nv9x_dd32_vxd_transport_t g_vxd_transport = { 0 };
+static NV9X_DD32_SHARED_DATA nv9x_pid_handle_entry_t   g_pid_handles[NV9X_DD32_MAX_PID_HANDLES] = { { 0 } };
 
 #if defined(__GNUC__) || defined(__clang__)
-static volatile unsigned char g_transport_spin = 0u;
-static volatile unsigned char g_handle_spin = 0u;
+static NV9X_DD32_SHARED_DATA volatile unsigned char g_transport_spin = 0u;
+static NV9X_DD32_SHARED_DATA volatile unsigned char g_handle_spin = 0u;
 
 static void dd32_spin_lock(volatile unsigned char *lock)
 {
@@ -54,8 +54,8 @@ static void dd32_spin_unlock(volatile unsigned char *lock)
     __atomic_clear(lock, __ATOMIC_RELEASE);
 }
 #else
-static volatile uint32_t g_transport_spin = 0u;
-static volatile uint32_t g_handle_spin = 0u;
+static NV9X_DD32_SHARED_DATA volatile uint32_t g_transport_spin = 0u;
+static NV9X_DD32_SHARED_DATA volatile uint32_t g_handle_spin = 0u;
 
 static void dd32_spin_lock(volatile uint32_t *lock)
 {

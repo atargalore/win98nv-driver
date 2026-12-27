@@ -2,9 +2,10 @@
 /*
  * Host tool: makeshared <pe-file>
  *
- * Marks code/data sections (.text, .data, .bss, .nvshrd) of a PE32 DLL linked
- * at the Windows 98 SE shared arena (ImageBase == 0xB0000000) with
- * IMAGE_SCN_MEM_SHARED (0x10000000) and recomputes OptionalHeader.CheckSum.
+ * Marks .text and .nvshrd sections of a PE32 DLL linked at the Windows 98 SE
+ * shared arena (ImageBase == 0xB0000000) with IMAGE_SCN_MEM_SHARED (0x10000000)
+ * and recomputes OptionalHeader.CheckSum. Leaves CRT .data/.bss private per
+ * process and fails closed if .nvshrd is missing.
  *
  * Strictly validates MZ, PE\0\0, PE32 (0x010B), ImageBase, and all header /
  * section bounds before modifying the file. Never mutates rejected files.
@@ -49,26 +50,19 @@ static void wr_le32(uint8_t *p, uint32_t v)
     p[3] = (uint8_t)((v >> 24) & 0xFFu);
 }
 
-static int section_should_share(const uint8_t name_bytes[8])
+static int section_name_eq(const uint8_t name_bytes[8], const char *target)
 {
-    static const char *const shared_names[] = {
-        ".text",
-        ".data",
-        ".bss",
-        ".nvshrd"
-    };
     char name[9];
-    size_t i;
 
     memcpy(name, name_bytes, 8u);
     name[8] = '\0';
+    return strcmp(name, target) == 0;
+}
 
-    for (i = 0u; i < sizeof(shared_names) / sizeof(shared_names[0]); ++i) {
-        if (strcmp(name, shared_names[i]) == 0) {
-            return 1;
-        }
-    }
-    return 0;
+static int section_should_share(const uint8_t name_bytes[8])
+{
+    return section_name_eq(name_bytes, ".text") ||
+           section_name_eq(name_bytes, ".nvshrd");
 }
 
 static uint32_t compute_pe_checksum(const uint8_t *buf, size_t size, size_t chk_off)
@@ -169,6 +163,7 @@ int main(int argc, char **argv)
     uint32_t size_of_headers;
     uint32_t i;
     uint32_t shared_count = 0u;
+    uint32_t found_nvshrd = 0u;
     uint32_t checksum;
 
     if (argc != 2 || argv[1] == NULL || argv[1][0] == '\0') {
@@ -267,9 +262,18 @@ int main(int argc, char **argv)
                 return 1;
             }
         }
+        if (section_name_eq(sec, ".nvshrd")) {
+            found_nvshrd = 1u;
+        }
     }
 
-    /* Apply IMAGE_SCN_MEM_SHARED on code/data sections only. */
+    if (found_nvshrd == 0u) {
+        fprintf(stderr, "makeshared: missing required .nvshrd section in '%s'\n", path);
+        free(buf);
+        return 1;
+    }
+
+    /* Apply IMAGE_SCN_MEM_SHARED on .text and .nvshrd only. */
     for (i = 0u; i < (uint32_t)num_secs; ++i) {
         uint8_t *sec = buf + sec_off + ((size_t)i * PE_SEC_HDR_SIZE);
         if (section_should_share(sec)) {
