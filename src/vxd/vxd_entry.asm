@@ -147,14 +147,19 @@ ctrl_exit:
 
 ctrl_destroy_pid:
         ; EDX holds dying process handle/PID token under Win98 VMM.
-        push    edx
+        ; wcc386 -3s treats EAX/ECX/EDX as caller-saved; preserve via callee-saved EBX.
+        push    ebx
+        mov     ebx, edx
+        push    ebx
         push    OFFSET g_nv9x_dev_storage
         call    nv9x_chan_pid_cleanup
         add     esp, 8
-        push    edx
+        push    ebx
         push    OFFSET g_nv9x_dev_storage
         call    nv9x_pid_cleanup
         add     esp, 8
+        mov     edx, ebx
+        pop     ebx
         jmp     ctrl_ok
 
 ctrl_ioctl:

@@ -203,6 +203,10 @@ typedef struct nv9x_vxd_ops {
 
     /* Optional x86 port I/O output for legacy VGA mode 03h register restore. */
     void     (*io_out8)(void *ctx, uint16_t port, uint8_t val);
+
+    /* Optional BAR1 VRAM write hook (when NULL, direct memcpy into bar1_lin runs). */
+    void     (*bar1_write)(void *ctx, void *bar1_lin, uint32_t offset,
+                           const void *src, uint32_t len);
 } nv9x_vxd_ops_t;
 
 /* ------------------------------------------------------------------ */
@@ -861,8 +865,9 @@ typedef struct nv9x_disp_state {
     uint8_t                scanout_bo_valid;
     uint8_t                cursor_uploaded;
     uint8_t                cursor_visible;
+    uint8_t                cursor_bar1_synced;
     uint8_t                gamma_valid;
-    uint8_t                pad0[3];
+    uint8_t                pad0[2];
 
     uint32_t               native_width;
     uint32_t               native_height;

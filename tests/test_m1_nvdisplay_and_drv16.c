@@ -276,16 +276,27 @@ static void test_cursor_gamma_scanline_and_vblank(void)
         cursor_img[i] = 0xFF00AA55u ^ i;
     }
 
-    /* Cursor targets 0xC67A (GA102_DISP_CURSOR) */
+    /* Cursor targets 0xC67A (GA102_DISP_CURSOR) and writes 16 KB pixels to BAR1 */
     assert(nv9x_disp_set_cursor(&dev, 120, 240, cursor_img, 1) == 0);
     assert(disp->last_cursor_class == NV9X_CLS_DISP_CURSOR);
     assert(hw->last_rm_ctrl_hclass == NV9X_CLS_DISP_CURSOR);
     assert(hw->last_rm_ctrl_cmd == NV9X_DISP_CTRL_SET_CURSOR);
     assert(disp->cursor_x == 120 && disp->cursor_y == 240);
     assert(disp->cursor_visible == 1u);
+    assert(disp->cursor_bar1_synced == 1u);
     assert(disp->cursor_argb[17] == (0xFF00AA55u ^ 17u));
+    assert(hw->bar1_write_count == 1u);
+    assert(hw->bar1_last_write_off == disp->cursor_vram_off);
+    assert(hw->bar1_last_write_len == NV9X_DISP_CURSOR_BYTES);
+    assert(memcmp(hw->bar1_cursor_shadow, cursor_img, NV9X_DISP_CURSOR_BYTES) == 0);
 
-    /* Verify CURSOR_SET IOCTL dispatch */
+    /* Moving already-uploaded cursor (argb64 == NULL) does not rewrite BAR1 */
+    assert(nv9x_disp_set_cursor(&dev, 150, 260, NULL, 1) == 0);
+    assert(disp->cursor_x == 150 && disp->cursor_y == 260);
+    assert(hw->bar1_write_count == 1u);
+
+    /* Verify CURSOR_SET IOCTL dispatch updates BAR1 pixels */
+    cursor_img[42] = 0xDEADBEEFu;
     memset(&creq, 0, sizeof(creq));
     creq.x = 300;
     creq.y = 400;
@@ -295,6 +306,40 @@ static void test_cursor_gamma_scanline_and_vblank(void)
                           &creq, (uint32_t)sizeof(creq), NULL, 0u, &bytes_ret) == 0);
     assert(disp->cursor_x == 300 && disp->cursor_y == 400);
     assert(disp->last_cursor_class == 0xC67Au);
+    assert(hw->bar1_write_count == 2u);
+    assert(memcmp(hw->bar1_cursor_shadow, cursor_img, NV9X_DISP_CURSOR_BYTES) == 0);
+
+    /* Direct bar1_lin memcpy path (bar1_write == NULL) + out-of-range -ERANGE check */
+    {
+        uint8_t *real_bar1 = (uint8_t *)calloc(1u, NV9X_BAR1_SCANOUT_SIZE);
+        void *saved_bar1_lin = dev.bar1_lin;
+        uint64_t saved_bar1_size = dev.bar1_size;
+        nv9x_vxd_ops_t direct_ops = hw->ops;
+        const nv9x_vxd_ops_t *saved_ops = dev.ops;
+
+        assert(real_bar1 != NULL);
+        direct_ops.bar1_write = NULL;
+        dev.ops = &direct_ops;
+        dev.bar1_lin = real_bar1;
+        dev.bar1_size = NV9X_BAR1_SCANOUT_SIZE;
+
+        cursor_img[0] = 0xCAFEB0B0u;
+        assert(nv9x_disp_set_cursor(&dev, 10, 20, cursor_img, 1) == 0);
+        assert(memcmp(real_bar1 + disp->cursor_vram_off, cursor_img,
+                      NV9X_DISP_CURSOR_BYTES) == 0);
+
+        /* Truncated bar1_size fails closed with -ERANGE without overwriting cursor */
+        dev.bar1_size = (uint64_t)disp->cursor_vram_off + 4096ULL;
+        cursor_img[0] = 0x11223344u;
+        assert(nv9x_disp_set_cursor(&dev, 10, 20, cursor_img, 1) == -ERANGE);
+        assert(rd_le32(real_bar1 + disp->cursor_vram_off) == 0xCAFEB0B0u);
+        assert(disp->cursor_argb[0] == 0xCAFEB0B0u);
+
+        dev.ops = saved_ops;
+        dev.bar1_lin = saved_bar1_lin;
+        dev.bar1_size = saved_bar1_size;
+        free(real_bar1);
+    }
 
     /* Gamma LUT uploads 256x16-bit RGB entries */
     for (i = 0u; i < NV9X_GAMMA_ENTRIES; ++i) {

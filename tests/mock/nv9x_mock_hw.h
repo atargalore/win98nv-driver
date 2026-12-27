@@ -229,6 +229,12 @@ struct nv9x_mock_hw {
     uint32_t               disp_vtotal;
     uint32_t               last_rm_ctrl_hclass;
     uint32_t               last_rm_ctrl_cmd;
+
+    /* Task 5 Fix Round 1: BAR1 cursor VRAM write capture (avoids 256 MB mock alloc) */
+    uint32_t               bar1_write_count;
+    uint32_t               bar1_last_write_off;
+    uint32_t               bar1_last_write_len;
+    uint8_t                bar1_cursor_shadow[NV9X_CURSOR_DIM * NV9X_CURSOR_DIM * 4u];
 };
 
 void     nv9x_mock_hw_init(nv9x_mock_hw_t *hw, uint16_t pci_dev_id,

@@ -978,6 +978,24 @@ static void mock_io_out8(void *ctx, uint16_t port, uint8_t val)
     }
 }
 
+static void mock_bar1_write(void *ctx, void *bar1_lin, uint32_t offset,
+                            const void *src, uint32_t len)
+{
+    nv9x_mock_hw_t *hw = (nv9x_mock_hw_t *)ctx;
+    uint32_t cur_base = NV9X_BAR1_SCANOUT_OFF + NV9X_DISP_CURSOR_OFF;
+    uint32_t cur_bytes = (uint32_t)sizeof(hw->bar1_cursor_shadow);
+
+    (void)bar1_lin;
+    hw->bar1_write_count += 1u;
+    hw->bar1_last_write_off = offset;
+    hw->bar1_last_write_len = len;
+    if (src != NULL && offset >= cur_base &&
+        (offset - cur_base) < cur_bytes &&
+        len <= (cur_bytes - (offset - cur_base))) {
+        memcpy(hw->bar1_cursor_shadow + (offset - cur_base), src, len);
+    }
+}
+
 void nv9x_mock_hw_init(nv9x_mock_hw_t *hw, uint16_t pci_dev_id,
                        uint64_t bar0, uint64_t bar1,
                        uint64_t bar1_size, uint64_t vram_bytes)
@@ -1017,6 +1035,7 @@ void nv9x_mock_hw_init(nv9x_mock_hw_t *hw, uint16_t pci_dev_id,
     hw->ops.config_load = mock_config_load;
     hw->ops.virt_to_phys = mock_virt_to_phys;
     hw->ops.io_out8 = mock_io_out8;
+    hw->ops.bar1_write = mock_bar1_write;
 
     hw->vram_bytes = vram_bytes;
     hw->gsp_mock_enabled = 1u;

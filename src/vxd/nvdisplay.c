@@ -401,6 +401,7 @@ int nv9x_disp_set_cursor(nv9x_device_t *dev, int32_t x, int32_t y,
                          const uint32_t *argb64, int visible)
 {
     nv9x_disp_state_t *disp;
+    int need_bar1_write = 0;
     int rc;
 
     if (dev == NULL) {
@@ -415,8 +416,6 @@ int nv9x_disp_set_cursor(nv9x_device_t *dev, int32_t x, int32_t y,
         if (!disp_ptr_valid(argb64, (size_t)NV9X_DISP_CURSOR_BYTES, 3u)) {
             return -EINVAL;
         }
-        memcpy(disp->cursor_argb, argb64, (size_t)NV9X_DISP_CURSOR_BYTES);
-        disp->cursor_uploaded = 1u;
     } else if (visible != 0 && disp->cursor_uploaded == 0u) {
         return -EINVAL;
     }
@@ -424,6 +423,40 @@ int nv9x_disp_set_cursor(nv9x_device_t *dev, int32_t x, int32_t y,
     rc = disp_ensure_scanout_bo(dev, disp);
     if (rc != 0) {
         return rc;
+    }
+
+    if (argb64 != NULL || (disp->cursor_uploaded != 0u && disp->cursor_bar1_synced == 0u)) {
+        need_bar1_write = 1;
+    }
+
+    /* Fail closed on out-of-range BAR1 cursor slot before mutating state or issuing RPC. */
+    if (dev->bar1_lin != NULL && need_bar1_write != 0) {
+        uint64_t bar1_limit = (dev->bar1_size <= (uint64_t)NV9X_BAR1_SIZE)
+                                  ? dev->bar1_size
+                                  : (uint64_t)NV9X_BAR1_SIZE;
+        if ((uint64_t)NV9X_DISP_CURSOR_BYTES > (uint64_t)NV9X_DISP_CURSOR_SLOT_SIZE ||
+            (uint64_t)disp->cursor_vram_off >= bar1_limit ||
+            (uint64_t)NV9X_DISP_CURSOR_BYTES > (bar1_limit - (uint64_t)disp->cursor_vram_off)) {
+            return -ERANGE;
+        }
+    }
+
+    if (argb64 != NULL) {
+        memcpy(disp->cursor_argb, argb64, (size_t)NV9X_DISP_CURSOR_BYTES);
+        disp->cursor_uploaded = 1u;
+        disp->cursor_bar1_synced = 0u;
+    }
+
+    if (dev->bar1_lin != NULL && need_bar1_write != 0) {
+        if (dev->ops != NULL && dev->ops->bar1_write != NULL) {
+            dev->ops->bar1_write(dev->ops->ctx, dev->bar1_lin,
+                                 disp->cursor_vram_off, disp->cursor_argb,
+                                 NV9X_DISP_CURSOR_BYTES);
+        } else {
+            memcpy((uint8_t *)dev->bar1_lin + disp->cursor_vram_off,
+                   disp->cursor_argb, (size_t)NV9X_DISP_CURSOR_BYTES);
+        }
+        disp->cursor_bar1_synced = 1u;
     }
 
     if (dev->gsp_ready != 0u) {
