@@ -1342,8 +1342,42 @@ typedef struct nv9x_d3d_ctx {
     uint32_t                 *last_pb;
 } nv9x_d3d_ctx_t;
 
+/* Win98 DDHAL_GETDRIVERINFODATA ABI layout (no <windows.h> dependency). */
+typedef struct nv9x_guid {
+    uint32_t Data1;
+    uint16_t Data2;
+    uint16_t Data3;
+    uint8_t  Data4[8];
+} nv9x_guid_t;
+
+typedef struct nv9x_ddhal_getdriverinfodata {
+    uint32_t    dwSize;
+    uint32_t    dwFlags;
+    nv9x_guid_t guidInfo;
+    uint32_t    dwExpectedSize;
+    void       *lpvData;
+    uint32_t    dwActualSize;
+    uint32_t    ddRVal;
+    uintptr_t   dwContext;
+} nv9x_ddhal_getdriverinfodata_t;
+
+#if defined(UINTPTR_MAX) && UINTPTR_MAX == 0xFFFFFFFFu
+NV9X_STATIC_ASSERT(sizeof(nv9x_ddhal_getdriverinfodata_t) == 44u,
+                   "DDHAL_GETDRIVERINFODATA must be 44 bytes on 32-bit Win98");
+#endif
+
+#define NV9X_GUID_D3DEXTENDEDCAPS_INIT \
+    { 0x7DE41F80u, 0x9D93u, 0x11D0u, \
+      { 0x89u, 0xABu, 0x00u, 0xA0u, 0xC9u, 0x05u, 0x41u, 0x29u } }
+
+#define NV9X_GUID_MISCELLANEOUSCALLBACKS_INIT \
+    { 0xEFD60CC0u, 0x49E7u, 0x11D0u, \
+      { 0x88u, 0x9Du, 0x00u, 0xAAu, 0x00u, 0xBBu, 0xB7u, 0x6Au } }
+
 /* Direct3D 3-8.1 HAL public API (Task 12). */
 void     nv9x_d3d_fill_caps(const nv9x_dd_ctx_t *ctx, nv9x_d3d_caps_t *out);
+uint32_t nv9x_d3d_get_driver_info(nv9x_dd_ctx_t *ctx,
+                                  nv9x_ddhal_getdriverinfodata_t *req);
 uint32_t nv9x_d3d_context_create(nv9x_dd_ctx_t *ctx,
                                  nv9x_dd_surface_t *rt,
                                  nv9x_dd_surface_t *zb,

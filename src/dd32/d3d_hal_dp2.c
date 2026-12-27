@@ -969,10 +969,15 @@ static uint32_t d3d_prepare_draw(nv9x_dd_ctx_t *ctx, nv9x_d3d_ctx_t *d3d,
                                  nv9x_pb_t *pb, uint32_t is_indexed,
                                  uint32_t prim_mode, uint32_t prim_count,
                                  uint32_t base_vertex, uint32_t vert_count,
-                                 uint64_t idx_va, uint32_t idx_count)
+                                 uint64_t idx_va, uint32_t idx_stride,
+                                 uint32_t idx_count)
 {
     int is_xyzrhw = d3d_current_is_xyzrhw(d3d);
     uint32_t rc;
+
+    if (is_indexed != 0u && idx_stride != 2u && idx_stride != 4u) {
+        return NV9X_DDERR_INVALIDPARAMS;
+    }
 
     rc = d3d_flush_if_needed(ctx, d3d, pb, 64u);
     if (rc != NV9X_DD_OK) {
@@ -992,11 +997,11 @@ static uint32_t d3d_prepare_draw(nv9x_dd_ctx_t *ctx, nv9x_d3d_ctx_t *d3d,
         return NV9X_DDERR_GENERIC;
     }
 
-    if (is_indexed) {
+    if (is_indexed != 0u) {
         uint32_t idx_words[4];
         idx_words[0] = (uint32_t)(idx_va >> 32);
         idx_words[1] = (uint32_t)(idx_va & 0xFFFFFFFFu);
-        idx_words[2] = (d3d->index_stride == 4u) ? 4u : 2u;
+        idx_words[2] = idx_stride;
         idx_words[3] = idx_count;
         if (nv9x_pb_emit_1(pb, NV9X_SUBC_3D, NVC797_METH_DRAW_VERTEX_BEGIN, prim_mode) != 0 ||
             nv9x_pb_emit(pb, NV9X_SUBC_3D, NVC797_METH_DRAW_INDEX_A, 4u, idx_words) != 0 ||
@@ -1069,15 +1074,21 @@ static nv9x_d3d_stateblock_t *d3d_alloc_sb(nv9x_d3d_ctx_t *d3d, uint32_t handle,
     return NULL;
 }
 
-static void d3d_sb_apply(nv9x_d3d_ctx_t *d3d, const nv9x_d3d_stateblock_t *sb,
-                         nv9x_pb_t *pb)
+static uint32_t d3d_sb_apply(nv9x_dd_ctx_t *ctx, nv9x_d3d_ctx_t *d3d,
+                             const nv9x_d3d_stateblock_t *sb, nv9x_pb_t *pb)
 {
-    uint32_t i, s;
+    uint32_t i, s, rc;
 
     for (i = 0u; i < NV9X_D3D_MAX_RS_INDEX; ++i) {
         if (sb->rs_dirty[i] != 0u) {
             d3d->render_states[i] = sb->rs_vals[i];
-            (void)d3d_emit_render_state(pb, i, sb->rs_vals[i]);
+            rc = d3d_flush_if_needed(ctx, d3d, pb, 8u);
+            if (rc != NV9X_DD_OK) {
+                return rc;
+            }
+            if (d3d_emit_render_state(pb, i, sb->rs_vals[i]) != 0) {
+                return NV9X_DDERR_GENERIC;
+            }
         }
     }
     for (s = 0u; s < NV9X_D3D_MAX_TSS_STAGES; ++s) {
@@ -1115,12 +1126,40 @@ static void d3d_sb_apply(nv9x_d3d_ctx_t *d3d, const nv9x_d3d_stateblock_t *sb,
     }
     for (i = 0u; i < NV9X_D3D_MAX_CLIP_PLANES; ++i) {
         if (sb->clip_dirty[i] != 0u) {
+            uint32_t pw[4];
             memcpy(d3d->clip_planes[i], sb->clip_planes[i], sizeof(d3d->clip_planes[i]));
+            pw[0] = d3d_f32_bits(d3d->clip_planes[i][0]);
+            pw[1] = d3d_f32_bits(d3d->clip_planes[i][1]);
+            pw[2] = d3d_f32_bits(d3d->clip_planes[i][2]);
+            pw[3] = d3d_f32_bits(d3d->clip_planes[i][3]);
+            rc = d3d_flush_if_needed(ctx, d3d, pb, 8u);
+            if (rc != NV9X_DD_OK) {
+                return rc;
+            }
+            if (nv9x_pb_emit(pb, NV9X_SUBC_3D,
+                             NVC797_METH_SET_CLIP_PLANE_DATA + (i * 16u),
+                             4u, pw) != 0) {
+                return NV9X_DDERR_GENERIC;
+            }
         }
     }
     for (i = 0u; i < NV9X_D3D_MAX_STREAMS; ++i) {
         if (sb->stream_dirty[i] != 0u) {
+            uint32_t sw[4];
             d3d->streams[i] = sb->streams[i];
+            sw[0] = 0u;
+            sw[1] = d3d->streams[i].vb_handle;
+            sw[2] = d3d->streams[i].stride;
+            sw[3] = d3d->streams[i].vb_handle;
+            rc = d3d_flush_if_needed(ctx, d3d, pb, 8u);
+            if (rc != NV9X_DD_OK) {
+                return rc;
+            }
+            if (nv9x_pb_emit(pb, NV9X_SUBC_3D,
+                             NVC797_METH_SET_VERTEX_STREAM_A(i),
+                             4u, sw) != 0) {
+                return NV9X_DDERR_GENERIC;
+            }
         }
     }
     if (sb->idx_dirty != 0u) {
@@ -1138,13 +1177,28 @@ static void d3d_sb_apply(nv9x_d3d_ctx_t *d3d, const nv9x_d3d_stateblock_t *sb,
     for (i = 0u; i < NV9X_D3D_MAX_VS_CONSTS; ++i) {
         if (sb->vs_const_dirty[i] != 0u) {
             memcpy(d3d->vs_consts[i], sb->vs_consts[i], sizeof(d3d->vs_consts[i]));
+            rc = d3d_flush_if_needed(ctx, d3d, pb, 16u);
+            if (rc != NV9X_DD_OK) {
+                return rc;
+            }
+            if (d3d_emit_cbuf_upload(pb, 0u, i, 1u, d3d->vs_consts) != 0) {
+                return NV9X_DDERR_GENERIC;
+            }
         }
     }
     for (i = 0u; i < NV9X_D3D_MAX_PS_CONSTS; ++i) {
         if (sb->ps_const_dirty[i] != 0u) {
             memcpy(d3d->ps_consts[i], sb->ps_consts[i], sizeof(d3d->ps_consts[i]));
+            rc = d3d_flush_if_needed(ctx, d3d, pb, 16u);
+            if (rc != NV9X_DD_OK) {
+                return rc;
+            }
+            if (d3d_emit_cbuf_upload(pb, 2u, i, 1u, d3d->ps_consts) != 0) {
+                return NV9X_DDERR_GENERIC;
+            }
         }
     }
+    return NV9X_DD_OK;
 }
 
 static void d3d_sb_capture(const nv9x_d3d_ctx_t *d3d, nv9x_d3d_stateblock_t *sb)
@@ -1384,6 +1438,49 @@ void nv9x_d3d_fill_caps(const nv9x_dd_ctx_t *ctx, nv9x_d3d_caps_t *out)
     out->dvMaxPointSize = 64.0f;
     out->dwMaxPrimitiveCount = 0x00FFFFFFu;
     out->dwMaxVertexIndex = 0x00FFFFFFu;
+}
+
+uint32_t nv9x_d3d_get_driver_info(nv9x_dd_ctx_t *ctx,
+                                  nv9x_ddhal_getdriverinfodata_t *req)
+{
+    static const nv9x_guid_t k_guid_d3d_ext_caps = NV9X_GUID_D3DEXTENDEDCAPS_INIT;
+    static const nv9x_guid_t k_guid_misc_cb = NV9X_GUID_MISCELLANEOUSCALLBACKS_INIT;
+    uint32_t min_size;
+
+    if (req == NULL) {
+        return NV9X_DDHAL_DRIVER_NOTHANDLED;
+    }
+    min_size = (uint32_t)(offsetof(nv9x_ddhal_getdriverinfodata_t, ddRVal) +
+                          sizeof(req->ddRVal));
+    if (req->dwSize < min_size) {
+        req->dwActualSize = 0u;
+        req->ddRVal = NV9X_DDERR_INVALIDPARAMS;
+        return NV9X_DDHAL_DRIVER_NOTHANDLED;
+    }
+
+    if (memcmp(&req->guidInfo, &k_guid_d3d_ext_caps, sizeof(nv9x_guid_t)) == 0) {
+        nv9x_d3d_caps_t caps;
+        if (req->lpvData == NULL || req->dwExpectedSize < (uint32_t)sizeof(caps)) {
+            req->dwActualSize = (uint32_t)sizeof(caps);
+            req->ddRVal = NV9X_DDERR_INVALIDPARAMS;
+            return NV9X_DDHAL_DRIVER_HANDLED;
+        }
+        nv9x_d3d_fill_caps(ctx, &caps);
+        memcpy(req->lpvData, &caps, sizeof(caps));
+        req->dwActualSize = (uint32_t)sizeof(caps);
+        req->ddRVal = NV9X_DD_OK;
+        return NV9X_DDHAL_DRIVER_HANDLED;
+    }
+
+    if (memcmp(&req->guidInfo, &k_guid_misc_cb, sizeof(nv9x_guid_t)) == 0) {
+        req->dwActualSize = 0u;
+        req->ddRVal = NV9X_DDERR_UNSUPPORTED;
+        return NV9X_DDHAL_DRIVER_NOTHANDLED;
+    }
+
+    req->dwActualSize = 0u;
+    req->ddRVal = NV9X_DDERR_UNSUPPORTED;
+    return NV9X_DDHAL_DRIVER_NOTHANDLED;
 }
 
 uint32_t nv9x_d3d_context_create(nv9x_dd_ctx_t *ctx,
@@ -1704,7 +1801,7 @@ uint32_t nv9x_d3d_execute_dx3(nv9x_dd_ctx_t *ctx, nv9x_d3d_ctx_t *d3d,
                 nv9x_d3d_point_t pt;
                 memcpy(&pt, cur + (i * inst.bSize), sizeof(pt));
                 rc = d3d_prepare_draw(ctx, d3d, &pb, 0u, NVC797_PRIM_POINTS,
-                                      pt.wCount, pt.wFirst, pt.wCount, 0ULL, 0u);
+                                      pt.wCount, pt.wFirst, pt.wCount, 0ULL, 0u, 0u);
                 if (rc != NV9X_DD_OK) {
                     return rc;
                 }
@@ -1719,7 +1816,7 @@ uint32_t nv9x_d3d_execute_dx3(nv9x_dd_ctx_t *ctx, nv9x_d3d_ctx_t *d3d,
                 uint64_t idx_va = (uint64_t)(uintptr_t)cur;
                 rc = d3d_prepare_draw(ctx, d3d, &pb, 1u, NVC797_PRIM_LINELIST,
                                       inst.wCount, 0u, 0u,
-                                      idx_va, (uint32_t)inst.wCount * 2u);
+                                      idx_va, 2u, (uint32_t)inst.wCount * 2u);
                 if (rc != NV9X_DD_OK) {
                     return rc;
                 }
@@ -1734,7 +1831,7 @@ uint32_t nv9x_d3d_execute_dx3(nv9x_dd_ctx_t *ctx, nv9x_d3d_ctx_t *d3d,
                 uint64_t idx_va = (uint64_t)(uintptr_t)cur;
                 rc = d3d_prepare_draw(ctx, d3d, &pb, 1u, NVC797_PRIM_TRIANGLIST,
                                       inst.wCount, 0u, 0u,
-                                      idx_va, (uint32_t)inst.wCount * 3u);
+                                      idx_va, 2u, (uint32_t)inst.wCount * 3u);
                 if (rc != NV9X_DD_OK) {
                     return rc;
                 }
@@ -1911,23 +2008,69 @@ uint32_t nv9x_d3d_execute_dx3(nv9x_dd_ctx_t *ctx, nv9x_d3d_ctx_t *d3d,
 /* Direct3D 6-8.1 DrawPrimitives2 HAL                                 */
 /* ------------------------------------------------------------------ */
 
-static uint32_t d3d_dp2_prim_mode(uint32_t d3d_prim)
+static int d3d_dp2_prim_counts(uint32_t d3d_prim, uint32_t prim_count,
+                               uint32_t *out_mode, uint32_t *out_elem_count)
 {
+    uint32_t mode;
+    uint32_t elems;
+
     switch (d3d_prim) {
-    case 1u: return NVC797_PRIM_POINTS;
-    case 2u: return NVC797_PRIM_LINELIST;
-    case 3u: return NVC797_PRIM_LINESTRIP;
-    case 4u: return NVC797_PRIM_TRIANGLIST;
-    case 5u: return NVC797_PRIM_TRIANGLESTRIP;
-    case 6u: return NVC797_PRIM_TRIANGLEFAN;
-    default: return NVC797_PRIM_TRIANGLIST;
+    case 1u: /* D3DPT_POINTLIST */
+        mode = NVC797_PRIM_POINTS;
+        elems = prim_count;
+        break;
+    case 2u: /* D3DPT_LINELIST */
+        if (prim_count > UINT32_MAX / 2u) {
+            return -1;
+        }
+        mode = NVC797_PRIM_LINELIST;
+        elems = prim_count * 2u;
+        break;
+    case 3u: /* D3DPT_LINESTRIP */
+        if (prim_count > UINT32_MAX - 1u) {
+            return -1;
+        }
+        mode = NVC797_PRIM_LINESTRIP;
+        elems = (prim_count == 0u) ? 0u : (prim_count + 1u);
+        break;
+    case 4u: /* D3DPT_TRIANGLELIST */
+        if (prim_count > UINT32_MAX / 3u) {
+            return -1;
+        }
+        mode = NVC797_PRIM_TRIANGLIST;
+        elems = prim_count * 3u;
+        break;
+    case 5u: /* D3DPT_TRIANGLESTRIP */
+        if (prim_count > UINT32_MAX - 2u) {
+            return -1;
+        }
+        mode = NVC797_PRIM_TRIANGLESTRIP;
+        elems = (prim_count == 0u) ? 0u : (prim_count + 2u);
+        break;
+    case 6u: /* D3DPT_TRIANGLEFAN */
+        if (prim_count > UINT32_MAX - 2u) {
+            return -1;
+        }
+        mode = NVC797_PRIM_TRIANGLEFAN;
+        elems = (prim_count == 0u) ? 0u : (prim_count + 2u);
+        break;
+    default:
+        return -1;
     }
+
+    if (out_mode != NULL) {
+        *out_mode = mode;
+    }
+    if (out_elem_count != NULL) {
+        *out_elem_count = elems;
+    }
+    return 0;
 }
 
-uint32_t nv9x_d3d_draw_primitives2(nv9x_dd_ctx_t *ctx, nv9x_d3d_ctx_t *d3d,
-                                   const void *cmd_buf, uint32_t cmd_bytes,
-                                   const void *vert_buf, uint32_t vert_bytes,
-                                   uint32_t vertex_stride, uint32_t flags)
+static uint32_t d3d_dp2_exec_stream(nv9x_dd_ctx_t *ctx, nv9x_d3d_ctx_t *d3d,
+                                    const void *cmd_buf, uint32_t cmd_bytes,
+                                    const void *vert_buf, uint32_t vert_bytes,
+                                    uint32_t vertex_stride, uint32_t flags)
 {
     const uint8_t *cur;
     uint32_t rem;
@@ -2274,7 +2417,10 @@ uint32_t nv9x_d3d_draw_primitives2(nv9x_dd_ctx_t *ctx, nv9x_d3d_ctx_t *d3d,
                     if (rc != NV9X_DD_OK) {
                         return rc;
                     }
-                    d3d_sb_apply(d3d, sb, &pb);
+                    rc = d3d_sb_apply(ctx, d3d, sb, &pb);
+                    if (rc != NV9X_DD_OK) {
+                        return rc;
+                    }
                     break;
                 }
                 case NV9X_D3DHAL_STATESETCAPTURE: {
@@ -2292,6 +2438,11 @@ uint32_t nv9x_d3d_draw_primitives2(nv9x_dd_ctx_t *ctx, nv9x_d3d_ctx_t *d3d,
                             d3d->stateblocks[s]->handle == ss.dwParam) {
                             free(d3d->stateblocks[s]);
                             d3d->stateblocks[s] = NULL;
+                            if (d3d->recording_active != 0u &&
+                                d3d->recording_handle == ss.dwParam) {
+                                d3d->recording_active = 0u;
+                                d3d->recording_handle = 0u;
+                            }
                             break;
                         }
                     }
@@ -2599,7 +2750,7 @@ uint32_t nv9x_d3d_draw_primitives2(nv9x_dd_ctx_t *ctx, nv9x_d3d_ctx_t *d3d,
             if (count > 0u) {
                 uint64_t idx_va = (uint64_t)(uintptr_t)cur;
                 rc = d3d_prepare_draw(ctx, d3d, &pb, 1u, NVC797_PRIM_TRIANGLIST,
-                                      count, sv.wVStart, 0u, idx_va, count * 3u);
+                                      count, sv.wVStart, 0u, idx_va, 2u, count * 3u);
                 if (rc != NV9X_DD_OK) {
                     return rc;
                 }
@@ -2625,7 +2776,7 @@ uint32_t nv9x_d3d_draw_primitives2(nv9x_dd_ctx_t *ctx, nv9x_d3d_ctx_t *d3d,
             if (count > 0u) {
                 uint64_t idx_va = (uint64_t)(uintptr_t)cur;
                 rc = d3d_prepare_draw(ctx, d3d, &pb, 1u, NVC797_PRIM_LINELIST,
-                                      count, sv.wVStart, 0u, idx_va, count * 2u);
+                                      count, sv.wVStart, 0u, idx_va, 2u, count * 2u);
                 if (rc != NV9X_DD_OK) {
                     return rc;
                 }
@@ -2655,20 +2806,20 @@ uint32_t nv9x_d3d_draw_primitives2(nv9x_dd_ctx_t *ctx, nv9x_d3d_ctx_t *d3d,
                 vcount = count * 3u;
             } else if (cmd.bCommand == NV9X_DDP2OP_TRIANGLESTRIP) {
                 pmode = NVC797_PRIM_TRIANGLESTRIP;
-                vcount = count + 2u;
+                vcount = (count == 0u) ? 0u : (count + 2u);
             } else if (cmd.bCommand == NV9X_DDP2OP_TRIANGLEFAN) {
                 pmode = NVC797_PRIM_TRIANGLEFAN;
-                vcount = count + 2u;
+                vcount = (count == 0u) ? 0u : (count + 2u);
             } else if (cmd.bCommand == NV9X_DDP2OP_LINELIST) {
                 pmode = NVC797_PRIM_LINELIST;
                 vcount = count * 2u;
             } else {
                 pmode = NVC797_PRIM_LINESTRIP;
-                vcount = count + 1u;
+                vcount = (count == 0u) ? 0u : (count + 1u);
             }
             if (count > 0u) {
                 rc = d3d_prepare_draw(ctx, d3d, &pb, 0u, pmode, count,
-                                      sv.wVStart, vcount, 0ULL, 0u);
+                                      sv.wVStart, vcount, 0ULL, 0u, 0u);
                 if (rc != NV9X_DD_OK) {
                     return rc;
                 }
@@ -2685,8 +2836,11 @@ uint32_t nv9x_d3d_draw_primitives2(nv9x_dd_ctx_t *ctx, nv9x_d3d_ctx_t *d3d,
                 memcpy(&pts, cur, sizeof(pts));
                 cur += sizeof(pts);
                 rem -= (uint32_t)sizeof(pts);
+                if (pts.wCount == 0u) {
+                    continue;
+                }
                 rc = d3d_prepare_draw(ctx, d3d, &pb, 0u, NVC797_PRIM_POINTS,
-                                      pts.wCount, pts.wVStart, pts.wCount, 0ULL, 0u);
+                                      pts.wCount, pts.wVStart, pts.wCount, 0ULL, 0u, 0u);
                 if (rc != NV9X_DD_OK) {
                     return rc;
                 }
@@ -2696,17 +2850,38 @@ uint32_t nv9x_d3d_draw_primitives2(nv9x_dd_ctx_t *ctx, nv9x_d3d_ctx_t *d3d,
 
         case NV9X_DDP2OP_DRAWPRIMITIVE:
         case NV9X_DDP2OP_DRAWPRIMITIVE2: {
+            int is_v2 = (cmd.bCommand == NV9X_DDP2OP_DRAWPRIMITIVE2);
             if (count > rem / (uint32_t)sizeof(nv9x_dp2_draw_prim_t)) {
                 return NV9X_DDERR_INVALIDPARAMS;
             }
             for (i = 0u; i < count; ++i) {
                 nv9x_dp2_draw_prim_t dp;
+                uint32_t pmode = 0u;
+                uint32_t vcount = 0u;
+                uint32_t base_v;
                 memcpy(&dp, cur, sizeof(dp));
                 cur += sizeof(dp);
                 rem -= (uint32_t)sizeof(dp);
-                rc = d3d_prepare_draw(ctx, d3d, &pb, 0u, d3d_dp2_prim_mode(dp.primType),
-                                      dp.PrimitiveCount, dp.VStart,
-                                      dp.PrimitiveCount * 3u, 0ULL, 0u);
+
+                if (d3d_dp2_prim_counts(dp.primType, dp.PrimitiveCount,
+                                        &pmode, &vcount) != 0) {
+                    return NV9X_DDERR_INVALIDPARAMS;
+                }
+                if (dp.PrimitiveCount == 0u) {
+                    continue;
+                }
+                if (is_v2) {
+                    uint32_t s0 = (d3d->streams[0].stride != 0u) ? d3d->streams[0].stride : stride;
+                    if (s0 == 0u || (dp.VStart % s0) != 0u) {
+                        return NV9X_DDERR_INVALIDPARAMS;
+                    }
+                    base_v = dp.VStart / s0;
+                } else {
+                    base_v = dp.VStart;
+                }
+                rc = d3d_prepare_draw(ctx, d3d, &pb, 0u, pmode,
+                                      dp.PrimitiveCount, base_v,
+                                      vcount, 0ULL, 0u, 0u);
                 if (rc != NV9X_DD_OK) {
                     return rc;
                 }
@@ -2716,19 +2891,54 @@ uint32_t nv9x_d3d_draw_primitives2(nv9x_dd_ctx_t *ctx, nv9x_d3d_ctx_t *d3d,
 
         case NV9X_DDP2OP_DRAWINDEXEDPRIMITIVE:
         case NV9X_DDP2OP_DRAWINDEXEDPRIMITIVE2: {
+            int is_v2 = (cmd.bCommand == NV9X_DDP2OP_DRAWINDEXEDPRIMITIVE2);
             if (count > rem / (uint32_t)sizeof(nv9x_dp2_draw_indexed_prim_t)) {
                 return NV9X_DDERR_INVALIDPARAMS;
             }
             for (i = 0u; i < count; ++i) {
                 nv9x_dp2_draw_indexed_prim_t dip;
+                uint32_t pmode = 0u;
+                uint32_t icount = 0u;
+                uint32_t idx_stride = d3d->index_stride;
+                uint64_t idx_off;
+                uint64_t idx_va;
+                uint32_t base_v;
                 memcpy(&dip, cur, sizeof(dip));
                 cur += sizeof(dip);
                 rem -= (uint32_t)sizeof(dip);
-                rc = d3d_prepare_draw(ctx, d3d, &pb, 1u, d3d_dp2_prim_mode(dip.primType),
-                                      dip.PrimitiveCount, dip.BaseVertexIndex,
-                                      dip.NumVertices,
-                                      (uint64_t)d3d->index_buf_handle + (uint64_t)dip.startIndex * 2ULL,
-                                      dip.PrimitiveCount * 3u);
+
+                if (idx_stride != 2u && idx_stride != 4u) {
+                    return NV9X_DDERR_INVALIDPARAMS;
+                }
+                if (d3d_dp2_prim_counts(dip.primType, dip.PrimitiveCount,
+                                        &pmode, &icount) != 0) {
+                    return NV9X_DDERR_INVALIDPARAMS;
+                }
+                if (dip.PrimitiveCount == 0u) {
+                    continue;
+                }
+                if (is_v2) {
+                    uint32_t s0 = (d3d->streams[0].stride != 0u) ? d3d->streams[0].stride : stride;
+                    if (s0 == 0u || (dip.BaseVertexIndex % s0) != 0u ||
+                        (dip.startIndex % idx_stride) != 0u) {
+                        return NV9X_DDERR_INVALIDPARAMS;
+                    }
+                    base_v = dip.BaseVertexIndex / s0;
+                    idx_off = (uint64_t)dip.startIndex;
+                } else {
+                    if ((uint64_t)dip.startIndex > (UINT64_MAX - (uint64_t)d3d->index_buf_handle) / (uint64_t)idx_stride) {
+                        return NV9X_DDERR_INVALIDPARAMS;
+                    }
+                    base_v = dip.BaseVertexIndex;
+                    idx_off = (uint64_t)dip.startIndex * (uint64_t)idx_stride;
+                }
+                if (idx_off > UINT64_MAX - (uint64_t)d3d->index_buf_handle) {
+                    return NV9X_DDERR_INVALIDPARAMS;
+                }
+                idx_va = (uint64_t)d3d->index_buf_handle + idx_off;
+                rc = d3d_prepare_draw(ctx, d3d, &pb, 1u, pmode,
+                                      dip.PrimitiveCount, base_v,
+                                      dip.NumVertices, idx_va, idx_stride, icount);
                 if (rc != NV9X_DD_OK) {
                     return rc;
                 }
@@ -2849,7 +3059,7 @@ uint32_t nv9x_d3d_draw_primitives2(nv9x_dd_ctx_t *ctx, nv9x_d3d_ctx_t *d3d,
                 bp.dst_rect.y = (uint32_t)tb.dst_y;
                 bp.dst_rect.w = bp.src_rect.w;
                 bp.dst_rect.h = bp.src_rect.h;
-                bp.flags = tb.dwFlags;
+                bp.flags = 0u;
                 {
                     uint32_t blt_rc = nv9x_dd_blt(ctx, &bp, &dd_rc);
                     if (blt_rc != NV9X_DD_OK) {
@@ -2878,6 +3088,20 @@ uint32_t nv9x_d3d_draw_primitives2(nv9x_dd_ctx_t *ctx, nv9x_d3d_ctx_t *d3d,
     return d3d_submit_pb(ctx, d3d, &pb);
 }
 
+uint32_t nv9x_d3d_draw_primitives2(nv9x_dd_ctx_t *ctx, nv9x_d3d_ctx_t *d3d,
+                                   const void *cmd_buf, uint32_t cmd_bytes,
+                                   const void *vert_buf, uint32_t vert_bytes,
+                                   uint32_t vertex_stride, uint32_t flags)
+{
+    uint32_t rc = d3d_dp2_exec_stream(ctx, d3d, cmd_buf, cmd_bytes,
+                                      vert_buf, vert_bytes, vertex_stride, flags);
+    if (rc != NV9X_DD_OK && d3d != NULL && d3d->recording_active != 0u) {
+        d3d->recording_active = 0u;
+        d3d->recording_handle = 0u;
+    }
+    return rc;
+}
+
 /* ------------------------------------------------------------------ */
 /* Win98 PE32 DLL Entry Points (NVDD32.DLL linked at 0xB0000000)      */
 /* ------------------------------------------------------------------ */
@@ -2899,22 +3123,31 @@ __declspec(dllimport) int __stdcall DeviceIoControl(
     void *out_buf, uint32_t out_len, uint32_t *bytes_ret, void *overlapped);
 __declspec(dllimport) uint32_t __stdcall GetCurrentProcessId(void);
 
-typedef struct nv9x_win_crit_sec {
-    void    *debug_info;
-    int32_t  lock_count;
-    int32_t  recursion_count;
-    void    *owning_thread;
-    void    *lock_semaphore;
-    uint32_t spin_count;
-} nv9x_win_crit_sec_t;
+typedef struct nv9x_win_proc_slot {
+    uint32_t       pid;
+    uint32_t       in_use;
+    nv9x_dd_ctx_t *ctx;
+} nv9x_win_proc_slot_t;
 
-__declspec(dllimport) void __stdcall InitializeCriticalSection(nv9x_win_crit_sec_t *cs);
-__declspec(dllimport) void __stdcall EnterCriticalSection(nv9x_win_crit_sec_t *cs);
-__declspec(dllimport) void __stdcall LeaveCriticalSection(nv9x_win_crit_sec_t *cs);
+/*
+ * Because .data/.bss are marked IMAGE_SCN_MEM_SHARED for Win98SE arena
+ * residency at 0xB0000000, store zero Win32 HANDLEs or CRITICAL_SECTIONs
+ * here. Use an atomic spinlock and key every context strictly by PID.
+ */
+static volatile unsigned char g_nvdd32_proc_spin = 0u;
+static nv9x_win_proc_slot_t   g_nvdd32_procs[NV9X_DD32_MAX_PID_HANDLES];
 
-static nv9x_dd_ctx_t g_nvdd32_ctx;
-static nv9x_win_crit_sec_t g_nvdd32_cs;
-static uint32_t g_nvdd32_cs_init;
+static void win32_spin_lock(volatile unsigned char *lock)
+{
+    while (__atomic_test_and_set(lock, __ATOMIC_ACQUIRE)) {
+        /* spin */
+    }
+}
+
+static void win32_spin_unlock(volatile unsigned char *lock)
+{
+    __atomic_clear(lock, __ATOMIC_RELEASE);
+}
 
 static uintptr_t win32_vxd_open(void *user_ctx, uint32_t pid)
 {
@@ -2954,46 +3187,79 @@ static int win32_vxd_ioctl(void *user_ctx, uint32_t pid, uintptr_t handle,
     return ok ? 0 : -1;
 }
 
-static void win32_table_lock(void *user_ctx)
-{
-    (void)user_ctx;
-    if (g_nvdd32_cs_init != 0u) {
-        EnterCriticalSection(&g_nvdd32_cs);
-    }
-}
-
-static void win32_table_unlock(void *user_ctx)
-{
-    (void)user_ctx;
-    if (g_nvdd32_cs_init != 0u) {
-        LeaveCriticalSection(&g_nvdd32_cs);
-    }
-}
-
 static void win32_ensure_transport(void)
 {
     nv9x_dd32_vxd_transport_t tr;
-    if (g_nvdd32_cs_init == 0u) {
-        InitializeCriticalSection(&g_nvdd32_cs);
-        g_nvdd32_cs_init = 1u;
-    }
+
+    /* Leave lock_fn/unlock_fn NULL so ddraw_hal.c uses its atomic spinlock. */
     memset(&tr, 0, sizeof(tr));
     tr.open_fn = win32_vxd_open;
     tr.close_fn = win32_vxd_close;
     tr.ioctl_fn = win32_vxd_ioctl;
-    tr.lock_fn = win32_table_lock;
-    tr.unlock_fn = win32_table_unlock;
     nv9x_dd32_set_vxd_transport(&tr);
+}
+
+static nv9x_dd_ctx_t *win32_find_proc_ctx(uint32_t pid)
+{
+    nv9x_dd_ctx_t *found = NULL;
+    uint32_t i;
+
+    if (pid == 0u) {
+        return NULL;
+    }
+    win32_spin_lock(&g_nvdd32_proc_spin);
+    for (i = 0u; i < NV9X_DD32_MAX_PID_HANDLES; ++i) {
+        if (g_nvdd32_procs[i].in_use != 0u && g_nvdd32_procs[i].pid == pid) {
+            found = g_nvdd32_procs[i].ctx;
+            break;
+        }
+    }
+    win32_spin_unlock(&g_nvdd32_proc_spin);
+    return found;
+}
+
+static nv9x_dd_ctx_t *win32_detach_proc_ctx(uint32_t pid)
+{
+    nv9x_dd_ctx_t *detached = NULL;
+    uint32_t i;
+
+    if (pid == 0u) {
+        return NULL;
+    }
+    win32_spin_lock(&g_nvdd32_proc_spin);
+    for (i = 0u; i < NV9X_DD32_MAX_PID_HANDLES; ++i) {
+        if (g_nvdd32_procs[i].in_use != 0u && g_nvdd32_procs[i].pid == pid) {
+            detached = g_nvdd32_procs[i].ctx;
+            g_nvdd32_procs[i].pid = 0u;
+            g_nvdd32_procs[i].in_use = 0u;
+            g_nvdd32_procs[i].ctx = NULL;
+            break;
+        }
+    }
+    win32_spin_unlock(&g_nvdd32_proc_spin);
+    return detached;
 }
 
 int __stdcall DllMain(void *inst, uint32_t reason, void *reserved)
 {
+    uint32_t pid;
     (void)inst;
     (void)reserved;
+
     if (reason == NV9X_WIN_DLL_PROCESS_ATTACH) {
         win32_ensure_transport();
     } else if (reason == NV9X_WIN_DLL_PROCESS_DETACH) {
-        (void)nv9x_dd32_close_vxd_handle(GetCurrentProcessId());
+        nv9x_dd_ctx_t *ctx;
+        pid = GetCurrentProcessId();
+        ctx = win32_detach_proc_ctx(pid);
+        if (ctx != NULL) {
+            if (ctx->d3d_ctx != NULL) {
+                (void)nv9x_d3d_context_destroy(ctx, (nv9x_d3d_ctx_t *)ctx->d3d_ctx);
+            }
+            nv9x_ddraw_shutdown(ctx);
+            free(ctx);
+        }
+        (void)nv9x_dd32_close_vxd_handle(pid);
     }
     return 1;
 }
@@ -3002,44 +3268,69 @@ uint32_t __stdcall HAL_Init(void *hal_info)
 {
     nv9x_ddhalinfo_t *out = (nv9x_ddhalinfo_t *)hal_info;
     uint32_t pid = GetCurrentProcessId();
+    nv9x_dd_ctx_t *ctx;
 
+    if (pid == 0u) {
+        return NV9X_DDERR_GENERIC;
+    }
     win32_ensure_transport();
-    if (g_nvdd32_ctx.initialized == 0u) {
-        if (nv9x_ddraw_init(&g_nvdd32_ctx, pid) != 0) {
+
+    ctx = win32_find_proc_ctx(pid);
+    if (ctx == NULL) {
+        nv9x_dd_ctx_t *fresh = (nv9x_dd_ctx_t *)calloc(1u, sizeof(*fresh));
+        nv9x_dd_ctx_t *winner = NULL;
+        uint32_t free_slot = NV9X_DD32_MAX_PID_HANDLES;
+        uint32_t i;
+
+        if (fresh == NULL) {
+            return NV9X_DDERR_OUTOFMEMORY;
+        }
+        if (nv9x_ddraw_init(fresh, pid) != 0) {
+            free(fresh);
             return NV9X_DDERR_GENERIC;
         }
+
+        win32_spin_lock(&g_nvdd32_proc_spin);
+        for (i = 0u; i < NV9X_DD32_MAX_PID_HANDLES; ++i) {
+            if (g_nvdd32_procs[i].in_use != 0u) {
+                if (g_nvdd32_procs[i].pid == pid) {
+                    winner = g_nvdd32_procs[i].ctx;
+                    break;
+                }
+            } else if (free_slot == NV9X_DD32_MAX_PID_HANDLES) {
+                free_slot = i;
+            }
+        }
+        if (winner == NULL && free_slot < NV9X_DD32_MAX_PID_HANDLES) {
+            g_nvdd32_procs[free_slot].pid = pid;
+            g_nvdd32_procs[free_slot].in_use = 1u;
+            g_nvdd32_procs[free_slot].ctx = fresh;
+            winner = fresh;
+        }
+        win32_spin_unlock(&g_nvdd32_proc_spin);
+
+        if (winner == NULL) {
+            nv9x_ddraw_shutdown(fresh);
+            free(fresh);
+            return NV9X_DDERR_OUTOFMEMORY;
+        }
+        if (winner != fresh) {
+            nv9x_ddraw_shutdown(fresh);
+            free(fresh);
+        }
+        ctx = winner;
     }
+
     if (out != NULL) {
-        nv9x_ddraw_build_halinfo(&g_nvdd32_ctx, out);
+        nv9x_ddraw_build_halinfo(ctx, out);
     }
     return NV9X_DD_OK;
 }
 
-typedef struct nv9x_drvinfo_req {
-    uint32_t dwSize;
-    uint32_t dwFlags;
-    void    *lpvData;
-    uint32_t dwExpectedSize;
-    uint32_t dwActualSize;
-    uint32_t ddRVal;
-} nv9x_drvinfo_req_t;
-
 uint32_t __stdcall GetDriverInfo(void *drv_info)
 {
-    nv9x_drvinfo_req_t *req = (nv9x_drvinfo_req_t *)drv_info;
-    if (req == NULL) {
-        return NV9X_DDHAL_DRIVER_NOTHANDLED;
-    }
-    if (req->lpvData != NULL && req->dwExpectedSize >= (uint32_t)sizeof(nv9x_d3d_caps_t)) {
-        nv9x_d3d_caps_t caps;
-        nv9x_d3d_fill_caps(&g_nvdd32_ctx, &caps);
-        memcpy(req->lpvData, &caps, sizeof(caps));
-        req->dwActualSize = (uint32_t)sizeof(caps);
-        req->ddRVal = NV9X_DD_OK;
-        return NV9X_DDHAL_DRIVER_HANDLED;
-    }
-    req->ddRVal = NV9X_DDERR_UNSUPPORTED;
-    return NV9X_DDHAL_DRIVER_NOTHANDLED;
+    nv9x_dd_ctx_t *ctx = win32_find_proc_ctx(GetCurrentProcessId());
+    return nv9x_d3d_get_driver_info(ctx, (nv9x_ddhal_getdriverinfodata_t *)drv_info);
 }
 
 #endif /* _WIN32 */

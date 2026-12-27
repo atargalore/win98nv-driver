@@ -1172,6 +1172,285 @@ static void test_nvdd32_dll_pe_integrity(void)
     printf("[PASS] test_nvdd32_dll_pe_integrity\n");
 }
 
+/* ------------------------------------------------------------------ */
+/* Test 7: Fix Round 1 regressions                                    */
+/* ------------------------------------------------------------------ */
+
+static uint32_t f32_bits_test(float v)
+{
+    uint32_t u = 0u;
+    memcpy(&u, &v, sizeof(u));
+    return u;
+}
+
+static int pb_has_cbuf_bank_data(const parsed_method_t *pm, uint32_t count,
+                                 uint32_t bank, uint32_t expected_word0)
+{
+    uint32_t i;
+    int active_bank = -1;
+    for (i = 0u; i < count; ++i) {
+        if (pm[i].subc != NV9X_SUBC_3D) {
+            continue;
+        }
+        if (pm[i].method == NVC797_METH_SET_CBUF_SELECTOR_A) {
+            active_bank = (int)pm[i].value;
+        } else if (pm[i].method == NVC797_METH_LOAD_CBUF_DATA &&
+                   active_bank == (int)bank &&
+                   pm[i].value == expected_word0) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void test_fix_round1_regressions(void)
+{
+    nv9x_mock_hw_t hw;
+    nv9x_device_t dev;
+    d3d_mock_transport_t tr;
+    nv9x_dd_ctx_t dd;
+    nv9x_d3d_ctx_t *d3d = NULL;
+    nv9x_dd_surface_desc_t sdesc;
+    nv9x_dd_surface_t *rt = NULL, *tex_src = NULL, *tex_dst = NULL;
+    cmd_builder_t cb;
+    parsed_method_t pm[1024];
+    uint32_t pm_count;
+    uint32_t dd_rc = 0u;
+    uint32_t val = 0u;
+
+    setup_mock_gpu(&hw, &dev, &tr, 0x2204u, &dd, 0x2005u);
+    memset(&sdesc, 0, sizeof(sdesc));
+    sdesc.width = 128u; sdesc.height = 128u; sdesc.bpp = 32u;
+    sdesc.caps = NV9X_DDSCAPS_3DDEVICE | NV9X_DDSCAPS_VIDEOMEMORY;
+    assert(nv9x_dd_create_surface(&dd, &sdesc, &rt, &dd_rc) == NV9X_DD_OK);
+    sdesc.caps = NV9X_DDSCAPS_TEXTURE | NV9X_DDSCAPS_VIDEOMEMORY;
+    assert(nv9x_dd_create_surface(&dd, &sdesc, &tex_src, &dd_rc) == NV9X_DD_OK);
+    assert(nv9x_dd_create_surface(&dd, &sdesc, &tex_dst, &dd_rc) == NV9X_DD_OK);
+    assert(nv9x_d3d_context_create(&dd, rt, NULL, 0u, &d3d) == NV9X_DD_OK);
+
+    /* 7a. SETINDICES(4) followed by inline 16-bit INDEXEDTRIANGLELIST2 forces stride=2;
+     *     subsequent DRAWINDEXEDPRIMITIVE uses IB stride=4 and startIndex * 4 offset. */
+    memset(&cb, 0, sizeof(cb));
+    {
+        nv9x_dp2_set_indices_t si = { 0x4001u, 4u };
+        nv9x_dp2_start_vertex_t sv = { 0u };
+        nv9x_dp2_idx_tri2_t tri = { 0u, 1u, 2u };
+        cb_cmd(&cb, NV9X_DDP2OP_SETINDICES, 1u);
+        cb_append(&cb, &si, (uint32_t)sizeof(si));
+        cb_cmd(&cb, NV9X_DDP2OP_INDEXEDTRIANGLELIST2, 1u);
+        cb_append(&cb, &sv, (uint32_t)sizeof(sv));
+        cb_append(&cb, &tri, (uint32_t)sizeof(tri));
+    }
+    tr.all_pb_dwords = 0u;
+    assert(nv9x_d3d_draw_primitives2(&dd, d3d, cb.buf, cb.len, NULL, 0u, 36u, 0u) == NV9X_DD_OK);
+    pm_count = parse_pb(tr.all_pb, tr.all_pb_dwords, pm, 1024u);
+    assert(pb_has_method_val(pm, pm_count, NV9X_SUBC_3D, NVC797_METH_DRAW_INDEX_A + 8u, 2u));
+
+    memset(&cb, 0, sizeof(cb));
+    {
+        nv9x_dp2_draw_indexed_prim_t dip = { 4u /* TRIANGLELIST */, 1u, 0u, 6u, 5u, 2u };
+        cb_cmd(&cb, NV9X_DDP2OP_DRAWINDEXEDPRIMITIVE, 1u);
+        cb_append(&cb, &dip, (uint32_t)sizeof(dip));
+    }
+    tr.all_pb_dwords = 0u;
+    assert(nv9x_d3d_draw_primitives2(&dd, d3d, cb.buf, cb.len, NULL, 0u, 36u, 0u) == NV9X_DD_OK);
+    pm_count = parse_pb(tr.all_pb, tr.all_pb_dwords, pm, 1024u);
+    assert(pb_has_method_val(pm, pm_count, NV9X_SUBC_3D, NVC797_METH_DRAW_INDEX_A + 4u, 0x4001u + 20u));
+    assert(pb_has_method_val(pm, pm_count, NV9X_SUBC_3D, NVC797_METH_DRAW_INDEX_A + 8u, 4u));
+    assert(pb_has_method_val(pm, pm_count, NV9X_SUBC_3D, NVC797_METH_DRAW_INDEX_A + 12u, 6u));
+
+    /* 7b. DRAWPRIMITIVE overflow, invalid primType, exact counts, and DRAWPRIMITIVE2 byte offset. */
+    memset(&cb, 0, sizeof(cb));
+    {
+        nv9x_dp2_draw_prim_t dp_ovf = { 4u /* TRIANGLELIST */, 0u, 0x60000000u };
+        cb_cmd(&cb, NV9X_DDP2OP_DRAWPRIMITIVE, 1u);
+        cb_append(&cb, &dp_ovf, (uint32_t)sizeof(dp_ovf));
+    }
+    assert(nv9x_d3d_draw_primitives2(&dd, d3d, cb.buf, cb.len, NULL, 0u, 36u, 0u) == NV9X_DDERR_INVALIDPARAMS);
+
+    memset(&cb, 0, sizeof(cb));
+    {
+        nv9x_dp2_draw_prim_t dp_bad = { 99u, 0u, 1u };
+        cb_cmd(&cb, NV9X_DDP2OP_DRAWPRIMITIVE, 1u);
+        cb_append(&cb, &dp_bad, (uint32_t)sizeof(dp_bad));
+    }
+    assert(nv9x_d3d_draw_primitives2(&dd, d3d, cb.buf, cb.len, NULL, 0u, 36u, 0u) == NV9X_DDERR_INVALIDPARAMS);
+
+    memset(&cb, 0, sizeof(cb));
+    {
+        nv9x_dp2_draw_prim_t dp_line = { 2u /* LINELIST */, 0u, 3u };
+        nv9x_dp2_draw_prim_t dp_strip = { 5u /* TRIANGLESTRIP */, 0u, 2u };
+        nv9x_dp2_draw_prim_t dp_pts = { 1u /* POINTLIST */, 0u, 5u };
+        nv9x_dp2_draw_prim_t dp2 = { 4u /* TRIANGLELIST */, 72u /* 2 * 36 */, 1u };
+        cb_cmd(&cb, NV9X_DDP2OP_DRAWPRIMITIVE, 3u);
+        cb_append(&cb, &dp_line, (uint32_t)sizeof(dp_line));
+        cb_append(&cb, &dp_strip, (uint32_t)sizeof(dp_strip));
+        cb_append(&cb, &dp_pts, (uint32_t)sizeof(dp_pts));
+        cb_cmd(&cb, NV9X_DDP2OP_DRAWPRIMITIVE2, 1u);
+        cb_append(&cb, &dp2, (uint32_t)sizeof(dp2));
+    }
+    tr.all_pb_dwords = 0u;
+    assert(nv9x_d3d_draw_primitives2(&dd, d3d, cb.buf, cb.len, NULL, 0u, 36u, 0u) == NV9X_DD_OK);
+    pm_count = parse_pb(tr.all_pb, tr.all_pb_dwords, pm, 1024u);
+    assert(pb_has_method_val(pm, pm_count, NV9X_SUBC_3D, NVC797_METH_DRAW_VERTEX_COUNT, 6u));
+    assert(pb_has_method_val(pm, pm_count, NV9X_SUBC_3D, NVC797_METH_DRAW_VERTEX_COUNT, 4u));
+    assert(pb_has_method_val(pm, pm_count, NV9X_SUBC_3D, NVC797_METH_DRAW_VERTEX_COUNT, 5u));
+    assert(pb_has_method_val(pm, pm_count, NV9X_SUBC_3D, NVC797_METH_DRAW_BASE_VERTEX, 2u));
+    assert(pb_has_method_val(pm, pm_count, NV9X_SUBC_3D, NVC797_METH_DRAW_VERTEX_COUNT, 3u));
+
+    /* 7c. STATESETDELETE during recording clears recording_active;
+     *     error return clears recording_active;
+     *     STATESETEXECUTE re-emits clip plane, VS/PS constants, and stream source. */
+    memset(&cb, 0, sizeof(cb));
+    {
+        nv9x_dp2_stateset_t ss_beg = { NV9X_D3DHAL_STATESETBEGIN, 5u, 0u };
+        nv9x_dp2_stateset_t ss_del = { NV9X_D3DHAL_STATESETDELETE, 5u, 0u };
+        cb_cmd(&cb, NV9X_DDP2OP_STATESET, 1u);
+        cb_append(&cb, &ss_beg, (uint32_t)sizeof(ss_beg));
+        cb_cmd(&cb, NV9X_DDP2OP_STATESET, 1u);
+        cb_append(&cb, &ss_del, (uint32_t)sizeof(ss_del));
+    }
+    assert(nv9x_d3d_draw_primitives2(&dd, d3d, cb.buf, cb.len, NULL, 0u, 36u, 0u) == NV9X_DD_OK);
+    assert(d3d->recording_active == 0u);
+    assert(d3d->recording_handle == 0u);
+
+    memset(&cb, 0, sizeof(cb));
+    {
+        nv9x_dp2_stateset_t ss_beg = { NV9X_D3DHAL_STATESETBEGIN, 6u, 0u };
+        nv9x_dp2_draw_prim_t dp_bad = { 99u, 0u, 1u };
+        cb_cmd(&cb, NV9X_DDP2OP_STATESET, 1u);
+        cb_append(&cb, &ss_beg, (uint32_t)sizeof(ss_beg));
+        cb_cmd(&cb, NV9X_DDP2OP_DRAWPRIMITIVE, 1u);
+        cb_append(&cb, &dp_bad, (uint32_t)sizeof(dp_bad));
+    }
+    assert(nv9x_d3d_draw_primitives2(&dd, d3d, cb.buf, cb.len, NULL, 0u, 36u, 0u) == NV9X_DDERR_INVALIDPARAMS);
+    assert(d3d->recording_active == 0u);
+    assert(d3d->recording_handle == 0u);
+
+    memset(&cb, 0, sizeof(cb));
+    {
+        nv9x_dp2_stateset_t ss_beg = { NV9X_D3DHAL_STATESETBEGIN, 7u, 0u };
+        nv9x_dp2_stateset_t ss_end = { NV9X_D3DHAL_STATESETEND, 7u, 0u };
+        nv9x_dp2_setclipplane_t cp_rec = { 1u, { 1.25f, -0.5f, 0.0f, 3.0f } };
+        nv9x_dp2_setclipplane_t cp_new = { 1u, { 9.0f, 9.0f, 9.0f, 9.0f } };
+        nv9x_dp2_set_shader_const_t vs_sc = { 3u, 1u };
+        float vs_rec[4] = { 2.5f, 0.0f, 0.0f, 1.0f };
+        float vs_new[4] = { 8.0f, 8.0f, 8.0f, 8.0f };
+        nv9x_dp2_set_shader_const_t ps_sc = { 2u, 1u };
+        float ps_rec[4] = { 0.75f, 0.25f, 0.5f, 1.0f };
+        float ps_new[4] = { 7.0f, 7.0f, 7.0f, 7.0f };
+        nv9x_dp2_set_stream_source_t sss_rec = { 0u, 0x3011u, 32u };
+        nv9x_dp2_set_stream_source_t sss_new = { 0u, 0x3022u, 64u };
+
+        cb_cmd(&cb, NV9X_DDP2OP_STATESET, 1u); cb_append(&cb, &ss_beg, (uint32_t)sizeof(ss_beg));
+        cb_cmd(&cb, NV9X_DDP2OP_SETCLIPPLANE, 1u); cb_append(&cb, &cp_rec, (uint32_t)sizeof(cp_rec));
+        cb_cmd(&cb, NV9X_DDP2OP_SETVERTEXSHADERCONST, 1u); cb_append(&cb, &vs_sc, (uint32_t)sizeof(vs_sc));
+        cb_append(&cb, vs_rec, (uint32_t)sizeof(vs_rec));
+        cb_cmd(&cb, NV9X_DDP2OP_SETPIXELSHADERCONST, 1u); cb_append(&cb, &ps_sc, (uint32_t)sizeof(ps_sc));
+        cb_append(&cb, ps_rec, (uint32_t)sizeof(ps_rec));
+        cb_cmd(&cb, NV9X_DDP2OP_SETSTREAMSOURCE, 1u); cb_append(&cb, &sss_rec, (uint32_t)sizeof(sss_rec));
+        cb_cmd(&cb, NV9X_DDP2OP_STATESET, 1u); cb_append(&cb, &ss_end, (uint32_t)sizeof(ss_end));
+
+        cb_cmd(&cb, NV9X_DDP2OP_SETCLIPPLANE, 1u); cb_append(&cb, &cp_new, (uint32_t)sizeof(cp_new));
+        cb_cmd(&cb, NV9X_DDP2OP_SETVERTEXSHADERCONST, 1u); cb_append(&cb, &vs_sc, (uint32_t)sizeof(vs_sc));
+        cb_append(&cb, vs_new, (uint32_t)sizeof(vs_new));
+        cb_cmd(&cb, NV9X_DDP2OP_SETPIXELSHADERCONST, 1u); cb_append(&cb, &ps_sc, (uint32_t)sizeof(ps_sc));
+        cb_append(&cb, ps_new, (uint32_t)sizeof(ps_new));
+        cb_cmd(&cb, NV9X_DDP2OP_SETSTREAMSOURCE, 1u); cb_append(&cb, &sss_new, (uint32_t)sizeof(sss_new));
+    }
+    assert(nv9x_d3d_draw_primitives2(&dd, d3d, cb.buf, cb.len, NULL, 0u, 36u, 0u) == NV9X_DD_OK);
+
+    memset(&cb, 0, sizeof(cb));
+    {
+        nv9x_dp2_stateset_t ss_exec = { NV9X_D3DHAL_STATESETEXECUTE, 7u, 0u };
+        cb_cmd(&cb, NV9X_DDP2OP_STATESET, 1u); cb_append(&cb, &ss_exec, (uint32_t)sizeof(ss_exec));
+    }
+    tr.all_pb_dwords = 0u;
+    assert(nv9x_d3d_draw_primitives2(&dd, d3d, cb.buf, cb.len, NULL, 0u, 36u, 0u) == NV9X_DD_OK);
+    pm_count = parse_pb(tr.all_pb, tr.all_pb_dwords, pm, 1024u);
+    assert(pb_has_method_val(pm, pm_count, NV9X_SUBC_3D,
+                             NVC797_METH_SET_CLIP_PLANE_DATA + 16u, f32_bits_test(1.25f)));
+    assert(pb_has_cbuf_bank_data(pm, pm_count, 0u, f32_bits_test(2.5f)));
+    assert(pb_has_cbuf_bank_data(pm, pm_count, 2u, f32_bits_test(0.75f)));
+    assert(pb_has_method_val(pm, pm_count, NV9X_SUBC_3D,
+                             NVC797_METH_SET_VERTEX_STREAM_A(0u) + 4u, 0x3011u));
+    assert(pb_has_method_val(pm, pm_count, NV9X_SUBC_3D,
+                             NVC797_METH_SET_VERTEX_STREAM_A(0u) + 8u, 32u));
+
+    /* 7d. TEXBLT with tb.dwFlags = 0x400 (DDBLT_COLORFILL) must NOT trigger COLORFILL. */
+    memset(&cb, 0, sizeof(cb));
+    {
+        nv9x_dp2_texblt_t tb = { tex_dst->id, tex_src->id, 0, 0, { 0, 0, 64, 64 }, NV9X_DDBLT_COLORFILL };
+        cb_cmd(&cb, NV9X_DDP2OP_TEXBLT, 1u);
+        cb_append(&cb, &tb, (uint32_t)sizeof(tb));
+    }
+    tr.all_pb_dwords = 0u;
+    assert(nv9x_d3d_draw_primitives2(&dd, d3d, cb.buf, cb.len, NULL, 0u, 36u, 0u) == NV9X_DD_OK);
+    pm_count = parse_pb(tr.all_pb, tr.all_pb_dwords, pm, 1024u);
+    assert(pb_has_method(pm, pm_count, NV9X_SUBC_2D, NV902D_METH_PIXELS_DST_X0, &val));
+    assert(!pb_has_method(pm, pm_count, NV9X_SUBC_2D, NV902D_METH_RENDER_SOLID_PRIM_X0, NULL));
+
+    /* 7e. nv9x_d3d_get_driver_info with real Win98 DDHAL_GETDRIVERINFODATA layout. */
+    {
+        static const nv9x_guid_t k_ext_caps = NV9X_GUID_D3DEXTENDEDCAPS_INIT;
+        static const nv9x_guid_t k_misc_cb = NV9X_GUID_MISCELLANEOUSCALLBACKS_INIT;
+        static const nv9x_guid_t k_unknown = {
+            0x12345678u, 0x9ABCu, 0xDEF0u, { 1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u }
+        };
+        nv9x_ddhal_getdriverinfodata_t di;
+        nv9x_d3d_caps_t caps;
+
+        memset(&di, 0, sizeof(di));
+        memset(&caps, 0xAA, sizeof(caps));
+        di.dwSize = (uint32_t)sizeof(di);
+        di.guidInfo = k_ext_caps;
+        di.dwExpectedSize = (uint32_t)sizeof(caps);
+        di.lpvData = &caps;
+        assert(nv9x_d3d_get_driver_info(&dd, &di) == NV9X_DDHAL_DRIVER_HANDLED);
+        assert(di.ddRVal == NV9X_DD_OK);
+        assert(di.dwActualSize == (uint32_t)sizeof(caps));
+        assert((caps.dwDevCaps & NV9X_D3DDEVCAPS_HWTRANSFORMANDLIGHT) != 0u);
+
+        memset(&caps, 0x55, sizeof(caps));
+        di.dwExpectedSize = (uint32_t)sizeof(caps) - 1u;
+        di.lpvData = &caps;
+        di.ddRVal = 0u;
+        assert(nv9x_d3d_get_driver_info(&dd, &di) == NV9X_DDHAL_DRIVER_HANDLED);
+        assert(di.ddRVal == NV9X_DDERR_INVALIDPARAMS);
+        assert(di.dwActualSize == (uint32_t)sizeof(caps));
+        assert(((uint8_t *)&caps)[0] == 0x55u);
+
+        di.lpvData = NULL;
+        di.dwExpectedSize = (uint32_t)sizeof(caps);
+        assert(nv9x_d3d_get_driver_info(&dd, &di) == NV9X_DDHAL_DRIVER_HANDLED);
+        assert(di.ddRVal == NV9X_DDERR_INVALIDPARAMS);
+
+        memset(&di, 0, sizeof(di));
+        di.dwSize = (uint32_t)sizeof(di);
+        di.guidInfo = k_misc_cb;
+        assert(nv9x_d3d_get_driver_info(&dd, &di) == NV9X_DDHAL_DRIVER_NOTHANDLED);
+        assert(di.ddRVal == NV9X_DDERR_UNSUPPORTED);
+        assert(di.dwActualSize == 0u);
+
+        memset(&di, 0, sizeof(di));
+        di.dwSize = (uint32_t)sizeof(di);
+        di.guidInfo = k_unknown;
+        assert(nv9x_d3d_get_driver_info(&dd, &di) == NV9X_DDHAL_DRIVER_NOTHANDLED);
+        assert(di.ddRVal == NV9X_DDERR_UNSUPPORTED);
+        assert(di.dwActualSize == 0u);
+
+        memset(&di, 0, sizeof(di));
+        di.dwSize = 16u;
+        di.guidInfo = k_ext_caps;
+        assert(nv9x_d3d_get_driver_info(&dd, &di) == NV9X_DDHAL_DRIVER_NOTHANDLED);
+        assert(di.ddRVal == NV9X_DDERR_INVALIDPARAMS);
+    }
+
+    assert(nv9x_d3d_context_destroy(&dd, d3d) == NV9X_DD_OK);
+    teardown_mock_gpu(&hw, &dev, &dd);
+    printf("[PASS] test_fix_round1_regressions\n");
+}
+
 int main(void)
 {
     test_d3d_caps_hw_tnl_and_disabled();
@@ -1180,6 +1459,7 @@ int main(void)
     test_dp2_bounds_and_overflow_rejection();
     test_per_surface_selective_fence_wait();
     test_nvdd32_dll_pe_integrity();
+    test_fix_round1_regressions();
     printf("[OK] All test_m3_d3d_tnl_dp2 tests passed.\n");
     return 0;
 }
