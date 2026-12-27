@@ -1,0 +1,8 @@
+LIBRARY NV9X
+EXPORTS
+    CPlApplet
+    DllGetClassObject
+    DllCanUnloadNow
+    DllRegisterServer
+    DllUnregisterServer
+    Nv9xOpenControlPanel

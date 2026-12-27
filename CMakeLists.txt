@@ -247,4 +247,19 @@ if(NV9X_BUILD_TESTS AND NOT CMAKE_CROSSCOMPILING)
     )
     target_link_libraries(test_m4_opengl_icd PRIVATE nv9x_gl_core nv9x_vxd_core nv9x_mock_hw nv9x_common)
     add_test(NAME test_m4_opengl_icd COMMAND test_m4_opengl_icd)
+
+    add_library(nv9x_cpl_core STATIC
+        src/cpl/nv9x_cpl_pages.c
+        src/cpl/nv9x_cpl_main.c
+    )
+    target_include_directories(nv9x_cpl_core PUBLIC
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/cpl
+    )
+    target_link_libraries(nv9x_cpl_core PUBLIC nv9x_common m)
+
+    add_executable(test_m4_cpl
+        tests/test_m4_cpl.c
+    )
+    target_link_libraries(test_m4_cpl PRIVATE nv9x_cpl_core nv9x_vxd_core nv9x_mock_hw nv9x_common m)
+    add_test(NAME test_m4_cpl COMMAND test_m4_cpl)
 endif()

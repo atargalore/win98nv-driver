@@ -310,8 +310,58 @@ $(DIST_DIR)/NVGL9X.DLL: $(GL_SRCS) src/gl/nvgl9x_winsys.h src/gl/nvgl9x.def | di
 gl: m1 $(DIST_DIR)/NVGL9X.DLL
 	@echo "[gl] Built NVGL9X.DLL (12 Drv* WGL ICD exports) under $(DIST_DIR)."
 
-cpl: m1
-	@echo "[cpl] Control Panel target placeholder (NV9X.CPL added in Task 16)."
+CPL_DIR     := $(BUILD_DIR)/cpl
+CPL_ICO     := $(CPL_DIR)/nv9x_cpl.ico
+CPL_RES_OBJ := $(CPL_DIR)/nv9x_cpl_res.o
+CPL_SRCS    := \
+	src/common/nv9x_config.c \
+	src/cpl/nv9x_cpl_pages.c \
+	src/cpl/nv9x_cpl_main.c
+CPL_CFLAGS  := -std=c11 -O2 -Wall -Wextra -Werror -DWINVER=0x0410 -D_WIN32_WINNT=0x0410 -D_WIN32_IE=0x0400 -Iinclude -Isrc/cpl
+CPL_LDFLAGS := -shared -static-libgcc -Wl,--enable-stdcall-fixup,--kill-at -lcomctl32 -ladvapi32 -lgdi32 -luser32 -lkernel32 -lm
+
+$(CPL_DIR):
+	mkdir -p $(CPL_DIR)
+
+$(CPL_ICO): | $(CPL_DIR)
+	@printf '%s\n' \
+		'import struct, sys' \
+		'def mk_bmp(sz):' \
+		'    px = bytearray()' \
+		'    row_b = ((sz + 31) // 32) * 4' \
+		'    mask = b"\x00" * (row_b * sz)' \
+		'    pad = max(2, sz // 8)' \
+		'    for y in range(sz):' \
+		'        iy = sz - 1 - y' \
+		'        for x in range(sz):' \
+		'            b = (iy in (0, sz - 1)) or (x in (0, sz - 1))' \
+		'            die = (pad <= x < sz - pad) and (pad <= iy < sz - pad)' \
+		'            stripe = die and (((x + iy) % max(3, sz // 4) == 0) or (x < pad + max(1, sz // 8)))' \
+		'            if b: px += bytes((0x18, 0x18, 0x18, 0xFF))' \
+		'            elif stripe: px += bytes((0x00, 0xB9, 0x76, 0xFF))' \
+		'            elif die: px += bytes((0x20, 0x38, 0x26, 0xFF))' \
+		'            else: px += bytes((0x30, 0x30, 0x34, 0xFF))' \
+		'    hdr = struct.pack("<IIIHHIIIIII", 40, sz, sz * 2, 1, 32, 0, len(px) + len(mask), 0, 0, 0, 0)' \
+		'    return hdr + px + mask' \
+		'imgs = [(32, mk_bmp(32)), (16, mk_bmp(16))]' \
+		'out = bytearray(struct.pack("<HHH", 0, 1, len(imgs)))' \
+		'off = 6 + 16 * len(imgs)' \
+		'for sz, blob in imgs:' \
+		'    out += struct.pack("<BBBBHHII", sz, sz, 0, 0, 1, 32, len(blob), off)' \
+		'    off += len(blob)' \
+		'for _, blob in imgs:' \
+		'    out += blob' \
+		'open(sys.argv[1], "wb").write(out)' \
+		| python3 - $@
+
+$(CPL_RES_OBJ): src/cpl/nv9x_cpl.rc src/cpl/nv9x_cpl.h $(CPL_ICO) | $(CPL_DIR)
+	$(MINGW_WINDRES) -Iinclude -Isrc/cpl -I$(CPL_DIR) -O coff $< -o $@
+
+$(DIST_DIR)/NV9X.CPL: $(CPL_SRCS) src/cpl/nv9x_cpl.h src/cpl/nv9x_cpl.def $(CPL_RES_OBJ) | dist-dir
+	$(MINGW_CC) $(CPL_CFLAGS) $(CPL_SRCS) $(CPL_RES_OBJ) src/cpl/nv9x_cpl.def -o $@ $(CPL_LDFLAGS)
+
+cpl: m1 $(DIST_DIR)/NV9X.CPL
+	@echo "[cpl] Built NV9X.CPL (6 exports, embedded icon + 6 property sheet dialogs) under $(DIST_DIR)."
 
 clean:
 	rm -rf $(BUILD_DIR) $(DIST_DIR)
