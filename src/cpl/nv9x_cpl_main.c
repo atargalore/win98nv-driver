@@ -668,19 +668,27 @@ static INT_PTR CALLBACK nv9x_page_dlg_proc(HWND hwnd, UINT msg, WPARAM wp, LPARA
     return FALSE;
 }
 
+static void nv9x_sheet_release(nv9x_cpl_sheet_t *sheet, uintptr_t dedup_key)
+{
+    if (sheet != NULL && sheet->refcount > 0) {
+        sheet->refcount -= 1;
+        if (sheet->refcount == 0) {
+            if (sheet->holds_module_lock != 0u) {
+                sheet->holds_module_lock = 0u;
+                (void)InterlockedDecrement(&g_com_objects);
+            }
+            nv9x_cpl_dedup_release(dedup_key);
+            free(sheet);
+        }
+    }
+}
+
 static UINT CALLBACK nv9x_page_release_cb(HWND hwnd, UINT msg, LPPROPSHEETPAGEA psp)
 {
     (void)hwnd;
     if (msg == PSPCB_RELEASE && psp != NULL && psp->lParam != 0) {
         nv9x_cpl_page_desc_t *desc = (nv9x_cpl_page_desc_t *)(uintptr_t)psp->lParam;
-        nv9x_cpl_sheet_t *sheet = desc->sheet;
-        if (sheet != NULL && sheet->refcount > 0) {
-            sheet->refcount -= 1;
-            if (sheet->refcount == 0) {
-                nv9x_cpl_dedup_release((uintptr_t)desc->hpage);
-                free(sheet);
-            }
-        }
+        nv9x_sheet_release(desc->sheet, (uintptr_t)desc->hpage);
     }
     return 1u;
 }
@@ -1011,6 +1019,9 @@ static HRESULT NV9X_CPL_STDMETHODCALL pse_add_pages(
 
 #ifdef _WIN32
     if (ops == &g_win32_ops) {
+        uint32_t added = 0u;
+        sheet->refcount = 1; /* Guard ref prevents UAF if add_fn fails synchronously. */
+        sheet->holds_module_lock = 0u;
         for (i = 0u; i < sheet->page_count; ++i) {
             HPROPSHEETPAGE hp;
             sheet->pages[i].hpage = (void *)(uintptr_t)lparam;
@@ -1019,13 +1030,17 @@ static HRESULT NV9X_CPL_STDMETHODCALL pse_add_pages(
                 sheet->refcount += 1;
                 if (!add_fn(hp, lparam)) {
                     DestroyPropertySheetPage(hp);
+                } else {
+                    added += 1u;
                 }
             }
         }
-        if (sheet->refcount == 0) {
-            nv9x_cpl_dedup_release((uintptr_t)lparam);
-            free(sheet);
+        if (added > 0u) {
+            /* Pin NV9X.CPL in memory while desk.cpl keeps property pages live. */
+            sheet->holds_module_lock = 1u;
+            (void)InterlockedIncrement(&g_com_objects);
         }
+        nv9x_sheet_release(sheet, (uintptr_t)lparam);
         return NV9X_S_OK;
     }
 #endif

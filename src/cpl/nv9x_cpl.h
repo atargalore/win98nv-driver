@@ -294,6 +294,7 @@ typedef struct nv9x_cpl_sheet {
     const nv9x_cpl_ops_t *ops;
     void                 *ops_ctx;
     int                   refcount;
+    uint32_t              holds_module_lock;
 } nv9x_cpl_sheet_t;
 
 /* Pure-C shared page & configuration logic (nv9x_cpl_pages.c). */
