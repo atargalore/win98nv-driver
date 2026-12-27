@@ -459,21 +459,173 @@ static uint32_t glide_lod_dim(GrLOD_t lod)
     return (uint32_t)(256u >> (uint32_t)lod);
 }
 
-static void glide_emit_shader_and_draw(nv9x_glide_ctx_t *ctx,
-                                       uint32_t prim_mode,
-                                       const GrVertex *verts,
-                                       uint32_t vert_count)
+typedef int (*glide_fetch_vert_fn)(const void *user_ctx, uint32_t idx,
+                                   GrVertex *out_vert);
+
+static int glide_fetch_array_vert(const void *user_ctx, uint32_t idx,
+                                  GrVertex *out_vert)
+{
+    const GrVertex *verts = (const GrVertex *)user_ctx;
+    *out_vert = verts[idx];
+    return 0;
+}
+
+static uint32_t glide_dwords_per_vert(const nv9x_glide_ctx_t *ctx)
+{
+    /* XY(3) + ZW(3) + RGBA(5) + UV0(3) = 14; + UV1(3) = 17 for Dual-TMU. */
+    return 14u + ((ctx->tmu_count >= 2u) ? 3u : 0u);
+}
+
+static int glide_emit_one_vertex(nv9x_glide_ctx_t *ctx, const GrVertex *v)
+{
+    uint32_t xy[2];
+    uint32_t zw[2];
+    uint32_t rgba[4];
+    uint32_t uv[2];
+
+    xy[0] = glide_f32_to_u32(v->x);
+    xy[1] = glide_f32_to_u32(v->y);
+    zw[0] = glide_f32_to_u32(v->z);
+    zw[1] = glide_f32_to_u32(v->oow);
+    rgba[0] = glide_f32_to_u32(v->r);
+    rgba[1] = glide_f32_to_u32(v->g);
+    rgba[2] = glide_f32_to_u32(v->b);
+    rgba[3] = glide_f32_to_u32(v->a);
+
+    if (nv9x_pb_emit(&ctx->pb, NV9X_SUBC_3D,
+                     NV9X_GLIDE_METH_VERTEX_XY, 2u, xy) != 0) {
+        return -1;
+    }
+    if (nv9x_pb_emit(&ctx->pb, NV9X_SUBC_3D,
+                     NV9X_GLIDE_METH_VERTEX_ZW, 2u, zw) != 0) {
+        return -1;
+    }
+    if (nv9x_pb_emit(&ctx->pb, NV9X_SUBC_3D,
+                     NV9X_GLIDE_METH_VERTEX_RGBA, 4u, rgba) != 0) {
+        return -1;
+    }
+    uv[0] = glide_f32_to_u32(v->tmuvtx[0].sow);
+    uv[1] = glide_f32_to_u32(v->tmuvtx[0].tow);
+    if (nv9x_pb_emit(&ctx->pb, NV9X_SUBC_3D,
+                     NV9X_GLIDE_METH_VERTEX_UV0, 2u, uv) != 0) {
+        return -1;
+    }
+    if (ctx->tmu_count >= 2u) {
+        uv[0] = glide_f32_to_u32(v->tmuvtx[1].sow);
+        uv[1] = glide_f32_to_u32(v->tmuvtx[1].tow);
+        if (nv9x_pb_emit(&ctx->pb, NV9X_SUBC_3D,
+                         NV9X_GLIDE_METH_VERTEX_UV1, 2u, uv) != 0) {
+            return -1;
+        }
+    }
+    return 0;
+}
+
+static int glide_emit_draw_chunk(nv9x_glide_ctx_t *ctx,
+                                 const nv9x_shader_bin_t *cached,
+                                 uint64_t hash,
+                                 uint32_t prim_mode,
+                                 uint32_t anchor_idx,
+                                 int has_anchor,
+                                 uint32_t start_idx,
+                                 uint32_t seq_count,
+                                 glide_fetch_vert_fn fetch_fn,
+                                 const void *fetch_ctx)
+{
+    uint32_t dpv = glide_dwords_per_vert(ctx);
+    uint32_t total_verts;
+    uint32_t max_verts;
+    uint32_t need;
+    uint32_t pb_start;
+    uint32_t i;
+    GrVertex v;
+
+    if (dpv == 0u || NV9X_GLIDE_PB_CAP_DWORDS <= 16u) {
+        return -1;
+    }
+    max_verts = (NV9X_GLIDE_PB_CAP_DWORDS - 16u) / dpv;
+    total_verts = seq_count + (has_anchor ? 1u : 0u);
+    if (total_verts == 0u || total_verts > max_verts) {
+        return -1;
+    }
+    if (total_verts > ((0xFFFFFFFFu - 16u) / dpv)) {
+        return -1;
+    }
+
+    need = 16u + total_verts * dpv;
+    glide_pb_ensure(ctx, need);
+    pb_start = ctx->pb.count_dwords;
+
+    if (ctx->shader_bind_count == 0u || hash != ctx->last_shader_hash ||
+        ctx->pb.count_dwords == 0u) {
+        uint32_t bind_words[4];
+        bind_words[0] = (uint32_t)(hash & 0xFFFFFFFFu);
+        bind_words[1] = (uint32_t)((hash >> 32) & 0xFFFFFFFFu);
+        bind_words[2] = cached->insn_count;
+        bind_words[3] = ((uint32_t)cached->num_gprs << 8) |
+                        (uint32_t)cached->num_textures;
+        if (nv9x_pb_emit(&ctx->pb, NV9X_SUBC_3D,
+                         NV9X_GLIDE_METH_BIND_SHADER, 4u, bind_words) != 0) {
+            return -1;
+        }
+        ctx->last_shader_hash = hash;
+        ctx->last_shader_insn_count = cached->insn_count;
+        ctx->last_shader_num_textures = cached->num_textures;
+        ctx->shader_bind_count += 1u;
+    }
+
+    if (nv9x_pb_emit_1(&ctx->pb, NV9X_SUBC_3D,
+                       NV9X_GLIDE_METH_BEGIN_DRAW, prim_mode) != 0) {
+        return -1;
+    }
+
+    if (has_anchor) {
+        if (fetch_fn(fetch_ctx, anchor_idx, &v) != 0) {
+            return -1;
+        }
+        if (glide_emit_one_vertex(ctx, &v) != 0) {
+            return -1;
+        }
+    }
+
+    for (i = 0u; i < seq_count; ++i) {
+        if (fetch_fn(fetch_ctx, start_idx + i, &v) != 0) {
+            return -1;
+        }
+        if (glide_emit_one_vertex(ctx, &v) != 0) {
+            return -1;
+        }
+    }
+
+    if (nv9x_pb_emit_1(&ctx->pb, NV9X_SUBC_3D,
+                       NV9X_GLIDE_METH_END_DRAW, total_verts) != 0) {
+        return -1;
+    }
+    ctx->draw_count += 1u;
+
+    (void)glide_dispatch_ioctl(ctx, NV9X_GLIDE_OP_DRAW,
+                               ctx->pb_buf + pb_start,
+                               (ctx->pb.count_dwords - pb_start) * 4u);
+    return 0;
+}
+
+static void glide_emit_indexed_draw(nv9x_glide_ctx_t *ctx,
+                                    uint32_t prim_mode,
+                                    uint32_t vert_count,
+                                    glide_fetch_vert_fn fetch_fn,
+                                    const void *fetch_ctx)
 {
     nv9x_glide_comb_key_t eff_key;
     uint64_t hash;
     const nv9x_shader_bin_t *cached;
     nv9x_shader_bin_t compiled;
-    uint32_t pb_start;
-    uint32_t i;
-    uint32_t need;
+    uint32_t dpv;
+    uint32_t max_verts;
     uint32_t store_n;
+    uint32_t i;
+    uint32_t pos;
 
-    if (ctx == NULL || verts == NULL || vert_count == 0u) {
+    if (ctx == NULL || fetch_fn == NULL || vert_count == 0u) {
         return;
     }
 
@@ -501,76 +653,121 @@ static void glide_emit_shader_and_draw(nv9x_glide_ctx_t *ctx,
         }
     }
 
-    need = 16u + vert_count * 16u;
-    glide_pb_ensure(ctx, need);
-    pb_start = ctx->pb.count_dwords;
-
-    if (ctx->shader_bind_count == 0u || hash != ctx->last_shader_hash) {
-        uint32_t bind_words[4];
-        bind_words[0] = (uint32_t)(hash & 0xFFFFFFFFu);
-        bind_words[1] = (uint32_t)((hash >> 32) & 0xFFFFFFFFu);
-        bind_words[2] = cached->insn_count;
-        bind_words[3] = ((uint32_t)cached->num_gprs << 8) |
-                        (uint32_t)cached->num_textures;
-        (void)nv9x_pb_emit(&ctx->pb, NV9X_SUBC_3D,
-                           NV9X_GLIDE_METH_BIND_SHADER, 4u, bind_words);
-        ctx->last_shader_hash = hash;
-        ctx->last_shader_insn_count = cached->insn_count;
-        ctx->last_shader_num_textures = cached->num_textures;
-        ctx->shader_bind_count += 1u;
-    }
-
-    (void)nv9x_pb_emit_1(&ctx->pb, NV9X_SUBC_3D,
-                         NV9X_GLIDE_METH_BEGIN_DRAW, prim_mode);
-
+    /* Record up to NV9X_GLIDE_MAX_TRACKED_VERTS for inspection/diagnostics. */
     store_n = (vert_count < NV9X_GLIDE_MAX_TRACKED_VERTS)
                   ? vert_count
                   : NV9X_GLIDE_MAX_TRACKED_VERTS;
     ctx->last_vert_count = store_n;
-
-    for (i = 0u; i < vert_count; ++i) {
-        uint32_t xy[2];
-        uint32_t zw[2];
-        uint32_t rgba[4];
-        uint32_t uv[2];
-
-        if (i < store_n) {
-            ctx->last_verts[i] = verts[i];
-        }
-        xy[0] = glide_f32_to_u32(verts[i].x);
-        xy[1] = glide_f32_to_u32(verts[i].y);
-        zw[0] = glide_f32_to_u32(verts[i].z);
-        zw[1] = glide_f32_to_u32(verts[i].oow);
-        rgba[0] = glide_f32_to_u32(verts[i].r);
-        rgba[1] = glide_f32_to_u32(verts[i].g);
-        rgba[2] = glide_f32_to_u32(verts[i].b);
-        rgba[3] = glide_f32_to_u32(verts[i].a);
-
-        (void)nv9x_pb_emit(&ctx->pb, NV9X_SUBC_3D,
-                           NV9X_GLIDE_METH_VERTEX_XY, 2u, xy);
-        (void)nv9x_pb_emit(&ctx->pb, NV9X_SUBC_3D,
-                           NV9X_GLIDE_METH_VERTEX_ZW, 2u, zw);
-        (void)nv9x_pb_emit(&ctx->pb, NV9X_SUBC_3D,
-                           NV9X_GLIDE_METH_VERTEX_RGBA, 4u, rgba);
-        uv[0] = glide_f32_to_u32(verts[i].tmuvtx[0].sow);
-        uv[1] = glide_f32_to_u32(verts[i].tmuvtx[0].tow);
-        (void)nv9x_pb_emit(&ctx->pb, NV9X_SUBC_3D,
-                           NV9X_GLIDE_METH_VERTEX_UV0, 2u, uv);
-        if (ctx->tmu_count >= 2u) {
-            uv[0] = glide_f32_to_u32(verts[i].tmuvtx[1].sow);
-            uv[1] = glide_f32_to_u32(verts[i].tmuvtx[1].tow);
-            (void)nv9x_pb_emit(&ctx->pb, NV9X_SUBC_3D,
-                               NV9X_GLIDE_METH_VERTEX_UV1, 2u, uv);
+    for (i = 0u; i < store_n; ++i) {
+        if (fetch_fn(fetch_ctx, i, &ctx->last_verts[i]) != 0) {
+            ctx->last_vert_count = i;
+            return;
         }
     }
 
-    (void)nv9x_pb_emit_1(&ctx->pb, NV9X_SUBC_3D,
-                         NV9X_GLIDE_METH_END_DRAW, vert_count);
-    ctx->draw_count += 1u;
+    dpv = glide_dwords_per_vert(ctx);
+    max_verts = (NV9X_GLIDE_PB_CAP_DWORDS - 16u) / dpv;
+    if (max_verts < 4u) {
+        return;
+    }
 
-    (void)glide_dispatch_ioctl(ctx, NV9X_GLIDE_OP_DRAW,
-                               ctx->pb_buf + pb_start,
-                               (ctx->pb.count_dwords - pb_start) * 4u);
+    if (vert_count <= max_verts) {
+        (void)glide_emit_draw_chunk(ctx, cached, hash, prim_mode,
+                                    0u, 0, 0u, vert_count,
+                                    fetch_fn, fetch_ctx);
+        return;
+    }
+
+    /* Chunk large vertex streams while preserving primitive connectivity. */
+    pos = 0u;
+    while (pos < vert_count) {
+        uint32_t rem = vert_count - pos;
+        uint32_t chunk;
+        int has_anchor = 0;
+
+        if (prim_mode == GR_TRIANGLES) {
+            uint32_t limit = max_verts - (max_verts % 3u);
+            chunk = (rem > limit) ? limit : rem;
+            if (glide_emit_draw_chunk(ctx, cached, hash, prim_mode,
+                                      0u, 0, pos, chunk,
+                                      fetch_fn, fetch_ctx) != 0) {
+                return;
+            }
+            pos += chunk;
+        } else if (prim_mode == GR_LINES) {
+            uint32_t limit = max_verts & ~1u;
+            chunk = (rem > limit) ? limit : rem;
+            if (glide_emit_draw_chunk(ctx, cached, hash, prim_mode,
+                                      0u, 0, pos, chunk,
+                                      fetch_fn, fetch_ctx) != 0) {
+                return;
+            }
+            pos += chunk;
+        } else if (prim_mode == GR_TRIANGLE_STRIP) {
+            /* Keep chunk even so repeating [end-2, end-1] preserves winding. */
+            uint32_t limit = max_verts & ~1u;
+            chunk = (rem > limit) ? limit : rem;
+            if (glide_emit_draw_chunk(ctx, cached, hash, prim_mode,
+                                      0u, 0, pos, chunk,
+                                      fetch_fn, fetch_ctx) != 0) {
+                return;
+            }
+            if (pos + chunk >= vert_count || chunk < 2u) {
+                break;
+            }
+            pos += (chunk - 2u);
+        } else if (prim_mode == GR_LINE_STRIP) {
+            chunk = (rem > max_verts) ? max_verts : rem;
+            if (glide_emit_draw_chunk(ctx, cached, hash, prim_mode,
+                                      0u, 0, pos, chunk,
+                                      fetch_fn, fetch_ctx) != 0) {
+                return;
+            }
+            if (pos + chunk >= vert_count || chunk < 1u) {
+                break;
+            }
+            pos += (chunk - 1u);
+        } else if (prim_mode == GR_TRIANGLE_FAN || prim_mode == GR_POLYGON) {
+            uint32_t limit;
+            if (pos > 0u) {
+                has_anchor = 1;
+                limit = max_verts - 1u;
+            } else {
+                limit = max_verts;
+            }
+            chunk = (rem > limit) ? limit : rem;
+            if (glide_emit_draw_chunk(ctx, cached, hash, prim_mode,
+                                      0u, has_anchor, pos, chunk,
+                                      fetch_fn, fetch_ctx) != 0) {
+                return;
+            }
+            if (pos + chunk >= vert_count || chunk < 1u) {
+                break;
+            }
+            pos += (chunk - 1u);
+        } else {
+            /* GR_POINTS or standalone primitives. */
+            chunk = (rem > max_verts) ? max_verts : rem;
+            if (glide_emit_draw_chunk(ctx, cached, hash, prim_mode,
+                                      0u, 0, pos, chunk,
+                                      fetch_fn, fetch_ctx) != 0) {
+                return;
+            }
+            pos += chunk;
+        }
+    }
+}
+
+static void glide_emit_shader_and_draw(nv9x_glide_ctx_t *ctx,
+                                       uint32_t prim_mode,
+                                       const GrVertex *verts,
+                                       uint32_t vert_count)
+{
+    if (verts == NULL) {
+        return;
+    }
+    glide_emit_indexed_draw(ctx, prim_mode, vert_count,
+                            glide_fetch_array_vert, verts);
 }
 
 /* ------------------------------------------------------------------ */
@@ -1415,12 +1612,43 @@ static void glide3_unpack_vertex(const nv9x_glide3_layout_t *l,
     }
 }
 
+typedef struct glide3_ptr_fetch {
+    const nv9x_glide3_layout_t *layout;
+    void *const                *ptrs;
+} glide3_ptr_fetch_t;
+
+typedef struct glide3_contig_fetch {
+    const nv9x_glide3_layout_t *layout;
+    const uint8_t              *base;
+    FxU32                       stride;
+} glide3_contig_fetch_t;
+
+static int glide_fetch_g3_ptr_vert(const void *user_ctx, uint32_t idx,
+                                   GrVertex *out_vert)
+{
+    const glide3_ptr_fetch_t *f = (const glide3_ptr_fetch_t *)user_ctx;
+    if (f->ptrs[idx] == NULL) {
+        return -1;
+    }
+    glide3_unpack_vertex(f->layout, (const uint8_t *)f->ptrs[idx], out_vert);
+    return 0;
+}
+
+static int glide_fetch_g3_contig_vert(const void *user_ctx, uint32_t idx,
+                                      GrVertex *out_vert)
+{
+    const glide3_contig_fetch_t *f = (const glide3_contig_fetch_t *)user_ctx;
+    glide3_unpack_vertex(f->layout,
+                         f->base + (size_t)idx * (size_t)f->stride,
+                         out_vert);
+    return 0;
+}
+
 void nv9x_glide3_draw_vertex_array(nv9x_glide_ctx_t *ctx, FxU32 mode,
                                    FxU32 count, void *pointers)
 {
     void *const *ptrs = (void *const *)pointers;
-    GrVertex batch[NV9X_GLIDE_MAX_TRACKED_VERTS];
-    FxU32 chunk;
+    glide3_ptr_fetch_t fetch;
     FxU32 i;
 
     if (ctx == NULL || ctx->win_open == 0u || ptrs == NULL || count == 0u) {
@@ -1429,16 +1657,15 @@ void nv9x_glide3_draw_vertex_array(nv9x_glide_ctx_t *ctx, FxU32 mode,
     if (ctx->vlayout.xy.mode == 0u) {
         return;
     }
-    chunk = (count > NV9X_GLIDE_MAX_TRACKED_VERTS)
-                ? NV9X_GLIDE_MAX_TRACKED_VERTS
-                : count;
-    for (i = 0u; i < chunk; ++i) {
+    /* Validate all pointers up front so partial draws cannot emit on NULL. */
+    for (i = 0u; i < count; ++i) {
         if (ptrs[i] == NULL) {
             return;
         }
-        glide3_unpack_vertex(&ctx->vlayout, (const uint8_t *)ptrs[i], &batch[i]);
     }
-    glide_emit_shader_and_draw(ctx, mode, batch, chunk);
+    fetch.layout = &ctx->vlayout;
+    fetch.ptrs = ptrs;
+    glide_emit_indexed_draw(ctx, mode, count, glide_fetch_g3_ptr_vert, &fetch);
 }
 
 void nv9x_glide3_draw_vertex_array_contiguous(nv9x_glide_ctx_t *ctx, FxU32 mode,
@@ -1446,10 +1673,9 @@ void nv9x_glide3_draw_vertex_array_contiguous(nv9x_glide_ctx_t *ctx, FxU32 mode,
                                               FxU32 stride)
 {
     const uint8_t *base = (const uint8_t *)vertex;
-    GrVertex batch[NV9X_GLIDE_MAX_TRACKED_VERTS];
+    glide3_contig_fetch_t fetch;
     uint32_t min_stride;
-    FxU32 chunk;
-    FxU32 i;
+    size_t max_size;
 
     if (ctx == NULL || ctx->win_open == 0u || base == NULL || count == 0u) {
         return;
@@ -1461,14 +1687,19 @@ void nv9x_glide3_draw_vertex_array_contiguous(nv9x_glide_ctx_t *ctx, FxU32 mode,
     if (stride < min_stride || stride == 0u) {
         return;
     }
-    chunk = (count > NV9X_GLIDE_MAX_TRACKED_VERTS)
-                ? NV9X_GLIDE_MAX_TRACKED_VERTS
-                : count;
-    for (i = 0u; i < chunk; ++i) {
-        glide3_unpack_vertex(&ctx->vlayout, base + (size_t)i * (size_t)stride,
-                             &batch[i]);
+    /*
+     * Guard offset math against 32-bit wrap and >2 GB spans across both
+     * 32-bit Win98/DOS targets and 64-bit host builds.
+     */
+    max_size = (size_t)0x7FFFFFFFu;
+    if ((size_t)min_stride >= max_size ||
+        (size_t)(count - 1u) > (max_size - (size_t)min_stride) / (size_t)stride) {
+        return;
     }
-    glide_emit_shader_and_draw(ctx, mode, batch, chunk);
+    fetch.layout = &ctx->vlayout;
+    fetch.base = base;
+    fetch.stride = stride;
+    glide_emit_indexed_draw(ctx, mode, count, glide_fetch_g3_contig_vert, &fetch);
 }
 
 FxU32 nv9x_glide3_get(const nv9x_glide_ctx_t *ctx, FxU32 pname,

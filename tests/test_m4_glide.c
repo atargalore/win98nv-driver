@@ -827,6 +827,254 @@ static void test_cross_built_artifacts_pe_and_ovl(void)
     printf("[PASS] test_cross_built_artifacts_pe_and_ovl\n");
 }
 
+static uint32_t read_pb_last_u32(const uint32_t *pb, uint32_t dwords,
+                                 uint32_t target_method, uint32_t *out_word0,
+                                 uint32_t *out_word1)
+{
+    uint32_t pos = 0u;
+    uint32_t hits = 0u;
+
+    while (pos < dwords) {
+        uint32_t hdr = pb[pos++];
+        uint32_t op = hdr >> 29;
+        uint32_t count = (hdr >> 16) & 0x1FFFu;
+        uint32_t method = (hdr & 0x1FFFu) << 2;
+
+        assert(op == NV9X_PB_OP_INC_METHOD || op == NV9X_PB_OP_NON_INC ||
+               op == NV9X_PB_OP_ONE_INC);
+        assert(pos + count <= dwords);
+        if (method == target_method && count >= 1u) {
+            hits += 1u;
+            if (out_word0 != NULL) {
+                *out_word0 = pb[pos];
+            }
+            if (out_word1 != NULL && count >= 2u) {
+                *out_word1 = pb[pos + 1u];
+            }
+        }
+        pos += count;
+    }
+    return hits;
+}
+
+typedef struct glide_chunk_capture {
+    uint32_t draw_calls;
+    uint32_t end_draw_counts[8];
+    uint32_t first_xy_x_bits[8];
+    uint32_t second_xy_x_bits[8];
+    uint32_t last_xy_x_bits[8];
+} glide_chunk_capture_t;
+
+static int mock_chunk_ioctl(void *user_ctx, uint32_t code,
+                            const void *in_buf, uint32_t in_len,
+                            void *out_buf, uint32_t out_len,
+                            uint32_t *bytes_ret)
+{
+    glide_chunk_capture_t *cap = (glide_chunk_capture_t *)user_ctx;
+    nv9x_glide_req_t req;
+    const uint32_t *pb;
+    uint32_t dwords;
+    uint32_t pos = 0u;
+    uint32_t idx;
+    uint32_t xy_seen = 0u;
+
+    assert(code == NV9X_IOCTL_GLIDE_DISPATCH);
+    assert(in_buf != NULL && in_len == (uint32_t)sizeof(req));
+    memcpy(&req, in_buf, sizeof(req));
+    if (req.opcode == NV9X_GLIDE_OP_DRAW) {
+        idx = cap->draw_calls;
+        assert(idx < 8u);
+        pb = (const uint32_t *)(uintptr_t)req.data_user_ptr;
+        dwords = req.data_bytes / 4u;
+        while (pos < dwords) {
+            uint32_t hdr = pb[pos++];
+            uint32_t count = (hdr >> 16) & 0x1FFFu;
+            uint32_t method = (hdr & 0x1FFFu) << 2;
+            assert(pos + count <= dwords);
+            if (method == NV9X_GLIDE_METH_VERTEX_XY && count == 2u) {
+                if (xy_seen == 0u) {
+                    cap->first_xy_x_bits[idx] = pb[pos];
+                } else if (xy_seen == 1u) {
+                    cap->second_xy_x_bits[idx] = pb[pos];
+                }
+                cap->last_xy_x_bits[idx] = pb[pos];
+                xy_seen += 1u;
+            } else if (method == NV9X_GLIDE_METH_END_DRAW && count == 1u) {
+                cap->end_draw_counts[idx] = pb[pos];
+            }
+            pos += count;
+        }
+        assert(cap->end_draw_counts[idx] == xy_seen);
+        cap->draw_calls += 1u;
+    }
+    if (out_buf != NULL && out_len >= (uint32_t)sizeof(req)) {
+        req.status = 0u;
+        memcpy(out_buf, &req, sizeof(req));
+        if (bytes_ret != NULL) {
+            *bytes_ret = (uint32_t)sizeof(req);
+        }
+    }
+    return 0;
+}
+
+static void test_dual_tmu_pb_wrap_no_drop(void)
+{
+    typedef struct vtx16 {
+        float x, y, s0, t0, s1, t1;
+    } vtx16_t;
+
+    nv9x_glide_ctx_t ctx;
+    nv9x_config_t cfg;
+    vtx16_t verts[16];
+    uint32_t i;
+    uint32_t end_val = 0u;
+    uint32_t last_x_bits = 0u;
+    uint32_t last_y_bits = 0u;
+    float last_x = 0.0f;
+    float last_y = 0.0f;
+
+    nv9x_config_init_defaults(&cfg);
+    assert(nv9x_glide_ctx_init(&ctx, &cfg, 3u, NV9X_SM_ARCH_GA102) == 0);
+    assert(nv9x_glide_sst_win_open(&ctx, GR_RESOLUTION_640x480,
+                                   GR_REFRESH_60Hz, GR_COLORFORMAT_ARGB,
+                                   GR_ORIGIN_UPPER_LEFT, 2, 1) == 1u);
+    nv9x_glide3_vertex_layout(&ctx, GR_PARAM_XY, 0, GR_PARAM_ENABLE);
+    nv9x_glide3_vertex_layout(&ctx, GR_PARAM_ST0, 8, GR_PARAM_ENABLE);
+    nv9x_glide3_vertex_layout(&ctx, GR_PARAM_ST1, 16, GR_PARAM_ENABLE);
+
+    for (i = 0u; i < 16u; ++i) {
+        verts[i].x = (float)i;
+        verts[i].y = (float)(i + 100u);
+        verts[i].s0 = 0.25f;
+        verts[i].t0 = 0.5f;
+        verts[i].s1 = 0.75f;
+        verts[i].t1 = 0.125f;
+    }
+
+    /*
+     * Position pushbuffer with exactly 275 dwords remaining. Old reservation
+     * (16 + 16*16 = 272 <= 275) failed to wrap and dropped UV1/END_DRAW on
+     * Dual-TMU (17 dwords/vert -> 281 dwords actual, 288 reserved).
+     */
+    ctx.pb.count_dwords = NV9X_GLIDE_PB_CAP_DWORDS - 275u;
+    ctx.pb.cur = ctx.pb.base + ctx.pb.count_dwords;
+    assert(nv9x_pb_remaining(&ctx.pb) == 275u);
+
+    nv9x_glide3_draw_vertex_array_contiguous(&ctx, GR_POINTS, 16u,
+                                             verts, (FxU32)sizeof(vtx16_t));
+
+    assert(ctx.draw_count == 1u);
+    assert(ctx.pb.count_dwords == 281u); /* BIND(5)+BEGIN(2)+16*17(272)+END(2) */
+    assert(count_pb_method(ctx.pb_buf, ctx.pb.count_dwords,
+                           NV9X_GLIDE_METH_BIND_SHADER) == 1u);
+    assert(count_pb_method(ctx.pb_buf, ctx.pb.count_dwords,
+                           NV9X_GLIDE_METH_VERTEX_UV1) == 16u);
+    assert(read_pb_last_u32(ctx.pb_buf, ctx.pb.count_dwords,
+                            NV9X_GLIDE_METH_END_DRAW, &end_val, NULL) == 1u);
+    assert(end_val == 16u);
+    assert(read_pb_last_u32(ctx.pb_buf, ctx.pb.count_dwords,
+                            NV9X_GLIDE_METH_VERTEX_XY,
+                            &last_x_bits, &last_y_bits) == 16u);
+    memcpy(&last_x, &last_x_bits, sizeof(last_x));
+    memcpy(&last_y, &last_y_bits, sizeof(last_y));
+    assert(last_x == 15.0f && last_y == 115.0f);
+
+    nv9x_glide_ctx_destroy(&ctx);
+    printf("[PASS] test_dual_tmu_pb_wrap_no_drop\n");
+}
+
+static void test_glide3x_large_vertex_array_and_stride_overflow(void)
+{
+    typedef struct vtx_xy {
+        float x, y;
+    } vtx_xy_t;
+
+    nv9x_glide_ctx_t ctx;
+    nv9x_config_t cfg;
+    vtx_xy_t verts[140];
+    void *ptrs[40];
+    glide_chunk_capture_t cap;
+    uint32_t i;
+    uint32_t end_val = 0u;
+    uint32_t last_x_bits = 0u;
+    uint32_t last_y_bits = 0u;
+    float fx = 0.0f;
+    float fy = 0.0f;
+
+    memset(&cap, 0, sizeof(cap));
+    nv9x_config_init_defaults(&cfg);
+    assert(nv9x_glide_ctx_init(&ctx, &cfg, 3u, NV9X_SM_ARCH_GA102) == 0);
+    nv9x_glide_ctx_set_transport(&ctx, mock_chunk_ioctl, &cap);
+    assert(nv9x_glide_sst_win_open(&ctx, GR_RESOLUTION_640x480,
+                                   GR_REFRESH_60Hz, GR_COLORFORMAT_ARGB,
+                                   GR_ORIGIN_UPPER_LEFT, 2, 1) == 1u);
+    nv9x_glide3_vertex_layout(&ctx, GR_PARAM_XY, 0, GR_PARAM_ENABLE);
+
+    for (i = 0u; i < 140u; ++i) {
+        verts[i].x = (float)i;
+        verts[i].y = (float)(i * 2u);
+        if (i < 40u) {
+            ptrs[i] = &verts[i];
+        }
+    }
+
+    /* 40-vertex pointer array: ALL 40 emitted (previously truncated to 16). */
+    nv9x_glide3_draw_vertex_array(&ctx, GR_TRIANGLES, 40u, ptrs);
+    assert(ctx.draw_count == 1u);
+    assert(cap.draw_calls == 1u);
+    assert(cap.end_draw_counts[0] == 40u);
+    memcpy(&fx, &cap.last_xy_x_bits[0], sizeof(fx));
+    assert(fx == 39.0f);
+    assert(read_pb_last_u32(ctx.pb_buf, ctx.pb.count_dwords,
+                            NV9X_GLIDE_METH_END_DRAW, &end_val, NULL) == 1u);
+    assert(end_val == 40u);
+    assert(read_pb_last_u32(ctx.pb_buf, ctx.pb.count_dwords,
+                            NV9X_GLIDE_METH_VERTEX_XY,
+                            &last_x_bits, &last_y_bits) == 40u);
+    memcpy(&fx, &last_x_bits, sizeof(fx));
+    memcpy(&fy, &last_y_bits, sizeof(fy));
+    assert(fx == 39.0f && fy == 78.0f);
+
+    /* NULL beyond index 15 must reject entire draw without partial emit. */
+    ptrs[39] = NULL;
+    nv9x_glide3_draw_vertex_array(&ctx, GR_TRIANGLES, 40u, ptrs);
+    assert(ctx.draw_count == 1u);
+    assert(cap.draw_calls == 1u);
+
+    /* 40-vertex contiguous GR_TRIANGLE_STRIP emits all 40 vertices. */
+    nv9x_glide3_draw_vertex_array_contiguous(&ctx, GR_TRIANGLE_STRIP, 40u,
+                                             verts, (FxU32)sizeof(vtx_xy_t));
+    assert(ctx.draw_count == 2u);
+    assert(cap.draw_calls == 2u);
+    assert(cap.end_draw_counts[1] == 40u);
+    memcpy(&fx, &cap.last_xy_x_bits[1], sizeof(fx));
+    assert(fx == 39.0f);
+
+    /* 140-vertex contiguous GR_TRIANGLE_STRIP chunks cleanly (118 + 24). */
+    nv9x_glide3_draw_vertex_array_contiguous(&ctx, GR_TRIANGLE_STRIP, 140u,
+                                             verts, (FxU32)sizeof(vtx_xy_t));
+    assert(ctx.draw_count == 4u);
+    assert(cap.draw_calls == 4u);
+    assert(cap.end_draw_counts[2] == 118u);
+    assert(cap.end_draw_counts[3] == 24u);
+    /* Verify even-winding strip continuation repeats vertices [116, 117]. */
+    memcpy(&fx, &cap.first_xy_x_bits[3], sizeof(fx));
+    assert(fx == 116.0f);
+    memcpy(&fx, &cap.second_xy_x_bits[3], sizeof(fx));
+    assert(fx == 117.0f);
+    memcpy(&fx, &cap.last_xy_x_bits[3], sizeof(fx));
+    assert(fx == 139.0f);
+
+    /* Huge count * stride overflow is rejected cleanly without touching memory. */
+    nv9x_glide3_draw_vertex_array_contiguous(&ctx, GR_TRIANGLES,
+                                             0xFFFFFFFFu, verts, 0xFFFFFFFFu);
+    assert(ctx.draw_count == 4u);
+    assert(cap.draw_calls == 4u);
+
+    nv9x_glide_ctx_destroy(&ctx);
+    printf("[PASS] test_glide3x_large_vertex_array_and_stride_overflow\n");
+}
+
 int main(void)
 {
     test_glide2x_selective_snap_bias_and_negative_guardband_coords();
@@ -834,6 +1082,8 @@ int main(void)
     test_palette_ncc_fog_and_gamma();
     test_lfb_lock_bar1_staging_bit_exact();
     test_glide3x_vertex_layout_and_guardband_passthrough();
+    test_dual_tmu_pb_wrap_no_drop();
+    test_glide3x_large_vertex_array_and_stride_overflow();
     test_cross_built_artifacts_pe_and_ovl();
     printf("ALL M4 GLIDE TESTS PASSED\n");
     return 0;
