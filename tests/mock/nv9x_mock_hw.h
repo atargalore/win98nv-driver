@@ -87,6 +87,8 @@ struct nv9x_mock_hw {
     /* PCI configuration space state */
     nv9x_mock_pci_dev_t    pci_devs[NV9X_MOCK_MAX_PCI_DEVS];
     uint32_t               pci_count;
+    uint32_t               bar_probe_writes;
+    uint32_t               bar_probe_decode_active_writes;
     uint64_t               vram_bytes;
     uint32_t               pmc_boot_0;
     uint32_t               pmc_boot_42;
@@ -108,6 +110,9 @@ struct nv9x_mock_hw {
     nv9x_mock_map_t        maps[NV9X_MOCK_MAX_MAPS];
     nv9x_mock_pte_range_t  pte_ranges[NV9X_MOCK_MAX_PTE_RANGES];
     uint32_t               pte_range_count;
+    uint32_t               pte_call_count;
+    uint32_t               pte_fail_on_call;
+    int                    pte_fail_rc;
     uint64_t               next_lin_base;
 
     /* 4 KB PAGEFIXED & PAGECONTIG allocation tracking */

@@ -338,11 +338,119 @@ static void test_ioctl_get_caps_and_reload_config(void)
     free(hw);
 }
 
+static void test_bar_sizing_disables_decode_and_restores_command(void)
+{
+    nv9x_mock_hw_t *hw = alloc_mock();
+    nv9x_device_t dev;
+    uint16_t cmd_after;
+    int rc;
+
+    /* Normal path: IO/MEM must be cleared during sizing writes and restored + BM set after. */
+    nv9x_mock_hw_init(hw, 0x2206u, 0xFC000000ULL, 0xE0000000ULL,
+                      0x10000000ULL, 0x280000000ULL);
+    init_dev_default(&dev, hw);
+    rc = nv9x_pci_claim_and_map(&dev);
+    assert(rc == 0);
+    assert(hw->bar_probe_writes == 4u);
+    assert(hw->bar_probe_decode_active_writes == 0u);
+    cmd_after = (uint16_t)(hw->ops.pci_read32(hw->ops.ctx, dev.pci_bus,
+                                              dev.pci_dev, dev.pci_fn,
+                                              NV9X_PCI_REG_COMMAND) & 0xFFFFu);
+    assert((cmd_after & (NV9X_PCI_CMD_IO | NV9X_PCI_CMD_MEM |
+                         NV9X_PCI_CMD_BUSMASTER)) ==
+           (NV9X_PCI_CMD_IO | NV9X_PCI_CMD_MEM | NV9X_PCI_CMD_BUSMASTER));
+
+    /* Error path (BAR1 >= 4 GB): IO/MEM cleared during probe and original command restored. */
+    nv9x_mock_hw_init(hw, 0x2684u, 0xFC000000ULL, 0x200000000ULL,
+                      0x10000000ULL, 0x600000000ULL);
+    init_dev_default(&dev, hw);
+    rc = nv9x_pci_claim_and_map(&dev);
+    assert(rc == -ERANGE);
+    assert(hw->bar_probe_writes == 4u);
+    assert(hw->bar_probe_decode_active_writes == 0u);
+    cmd_after = (uint16_t)(hw->ops.pci_read32(hw->ops.ctx, dev.pci_bus,
+                                              dev.pci_dev, dev.pci_fn,
+                                              NV9X_PCI_REG_COMMAND) & 0xFFFFu);
+    assert(cmd_after == (NV9X_PCI_CMD_IO | NV9X_PCI_CMD_MEM));
+
+    free(hw);
+}
+
+static void test_pat_pte_failure_disables_wc(void)
+{
+    nv9x_mock_hw_t *hw = alloc_mock();
+    nv9x_device_t dev;
+    uint64_t pat_before;
+
+    /* Failure on 3rd call (BAR1 Flip WC partition) reverts PAT MSR and leaves pat_wc_active == 0. */
+    nv9x_mock_hw_init(hw, 0x2206u, 0xFC000000ULL, 0xE0000000ULL,
+                      0x10000000ULL, 0x280000000ULL);
+    pat_before = hw->msr_pat;
+    hw->pte_fail_on_call = 3u;
+    hw->pte_fail_rc = -EIO;
+    init_dev_default(&dev, hw);
+    assert(nv9x_pci_claim_and_map(&dev) == 0);
+    assert(nv9x_pat_enable_wc(&dev) == 0);
+    assert(dev.pat_wc_active == 0u);
+    assert(hw->msr_pat == pat_before);
+    assert(strstr(hw->log_buf, "WC disabled") != NULL);
+    assert(nv9x_mock_hw_query_mem_type(hw, dev.bar1_phys + 0x00000000ULL) == NV9X_MEM_TYPE_UC);
+    assert(nv9x_mock_hw_query_mem_type(hw, dev.bar1_phys + 0x0FF00000ULL) == NV9X_MEM_TYPE_UC);
+    assert(nv9x_mock_hw_query_mem_type(hw, dev.bar0_phys + 0x00000000ULL) == NV9X_MEM_TYPE_UC);
+
+    /* Failure on 5th call (BAR1 UC tail) also reverts PAT MSR and leaves pat_wc_active == 0. */
+    nv9x_mock_hw_init(hw, 0x2206u, 0xFC000000ULL, 0xE0000000ULL,
+                      0x10000000ULL, 0x280000000ULL);
+    pat_before = hw->msr_pat;
+    hw->pte_fail_on_call = 5u;
+    hw->pte_fail_rc = -ENOMEM;
+    init_dev_default(&dev, hw);
+    assert(nv9x_pci_claim_and_map(&dev) == 0);
+    assert(nv9x_pat_enable_wc(&dev) == 0);
+    assert(dev.pat_wc_active == 0u);
+    assert(hw->msr_pat == pat_before);
+    assert(strstr(hw->log_buf, "WC disabled") != NULL);
+    assert(nv9x_mock_hw_query_mem_type(hw, dev.bar1_phys + 0x00000000ULL) == NV9X_MEM_TYPE_UC);
+
+    /* Missing pte_set_mem_type callback must not falsely set pat_wc_active = 1. */
+    nv9x_mock_hw_init(hw, 0x2206u, 0xFC000000ULL, 0xE0000000ULL,
+                      0x10000000ULL, 0x280000000ULL);
+    pat_before = hw->msr_pat;
+    hw->ops.pte_set_mem_type = NULL;
+    hw->has_mtrr = 0u;
+    init_dev_default(&dev, hw);
+    assert(nv9x_pci_claim_and_map(&dev) == 0);
+    assert(nv9x_pat_enable_wc(&dev) == 0);
+    assert(dev.pat_wc_active == 0u);
+    assert(hw->msr_pat == pat_before);
+    assert(strstr(hw->log_buf, "WC disabled") != NULL);
+
+    free(hw);
+}
+
+static void test_vga_pal_snoop_fallback_logs_warning(void)
+{
+    nv9x_mock_hw_t *hw = alloc_mock();
+    nv9x_device_t dev;
+
+    nv9x_mock_hw_init(hw, 0x2206u, 0xFC000000ULL, 0xE0000000ULL,
+                      0x10000000ULL, 0x280000000ULL);
+    hw->ops.pci_is_vga_enabled = NULL;
+    init_dev_default(&dev, hw);
+    assert(nv9x_pci_claim_and_map(&dev) == 0);
+    assert(strstr(hw->log_buf, "VGA_PAL_SNOOP") != NULL);
+
+    free(hw);
+}
+
 int main(void)
 {
     test_bar_above_4gb_fails_closed();
     test_primary_vga_selection_ignores_secondary_gpu();
+    test_bar_sizing_disables_decode_and_restores_command();
     test_pat_sets_slot4_wc_and_preserves_slots_0_to_3();
+    test_pat_pte_failure_disables_wc();
+    test_vga_pal_snoop_fallback_logs_warning();
     test_log_caps_at_256kb_and_mirrors_com1();
     test_bringup_stage_1_and_2_halt_cleanly();
     test_ioctl_get_caps_and_reload_config();

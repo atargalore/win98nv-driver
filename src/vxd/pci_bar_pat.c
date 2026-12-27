@@ -296,7 +296,13 @@ static void nv9x_pci_consider(const nv9x_vxd_ops_t *ops,
     if (ops->pci_is_vga_enabled != NULL) {
         vga_ok = (ops->pci_is_vga_enabled(ops->ctx, bus, dev, fn) != 0);
     } else {
-        vga_ok = ((cmd & NV9X_PCI_CMD_VGA_PAL) != 0u);
+        /*
+         * Legacy fallback heuristic only: PCI Command bit 5 is VGA Palette
+         * Snoop, NOT PCI-to-PCI bridge VGA Enable (Bridge Control 0x3E bit 3).
+         * Production Win98 SE VxD must implement ops->pci_is_vga_enabled via
+         * ConfigMg / bridge VGA Enable.
+         */
+        vga_ok = ((cmd & NV9X_PCI_CMD_VGA_PAL_SNOOP) != 0u);
     }
 
     if (sub_class == NV9X_PCI_SUBCLASS_VGA && vga_ok) {
@@ -405,6 +411,17 @@ static int nv9x_pci_probe_bar(const nv9x_vxd_ops_t *ops,
     if (ops->pci_bar_size != NULL) {
         size = ops->pci_bar_size(ops->ctx, bus, dev, fn, bar_index);
     } else {
+        uint16_t saved_cmd = (uint16_t)(ops->pci_read32(ops->ctx, bus, dev, fn,
+                                                        NV9X_PCI_REG_COMMAND) &
+                                        0xFFFFu);
+        uint16_t probe_cmd = (uint16_t)(saved_cmd &
+                                        (uint16_t)~(NV9X_PCI_CMD_IO |
+                                                    NV9X_PCI_CMD_MEM));
+        if (probe_cmd != saved_cmd) {
+            ops->pci_write32(ops->ctx, bus, dev, fn,
+                             NV9X_PCI_REG_COMMAND, (uint32_t)probe_cmd);
+        }
+
         ops->pci_write32(ops->ctx, bus, dev, fn, reg_off, 0xFFFFFFFFu);
         mask_lo = ops->pci_read32(ops->ctx, bus, dev, fn, reg_off);
         ops->pci_write32(ops->ctx, bus, dev, fn, reg_off, orig_lo);
@@ -428,6 +445,11 @@ static int nv9x_pci_probe_bar(const nv9x_vxd_ops_t *ops,
             if (m32 != 0u) {
                 size = (uint64_t)((uint32_t)(~m32) + 1u);
             }
+        }
+
+        if (probe_cmd != saved_cmd) {
+            ops->pci_write32(ops->ctx, bus, dev, fn,
+                             NV9X_PCI_REG_COMMAND, (uint32_t)saved_cmd);
         }
     }
 
@@ -472,6 +494,11 @@ int nv9x_pci_claim_and_map(nv9x_device_t *dev)
         return -EINVAL;
     }
     ops = dev->ops;
+
+    if (ops->pci_is_vga_enabled == NULL) {
+        (void)nv9x_log_write(dev, "PCI",
+                             "WARNING: pci_is_vga_enabled unset; using legacy VGA_PAL_SNOOP heuristic");
+    }
 
     rc = nv9x_pci_find_primary(ops, &cand);
     if (rc != 0) {
@@ -695,42 +722,78 @@ int nv9x_pat_enable_wc(nv9x_device_t *dev)
 
     ops->cpuid(ops->ctx, 1u, 0u, &eax, &ebx, &ecx, &edx);
     if ((edx & NV9X_CPUID_FEAT_EDX_PAT) != 0u) {
-        orig_pat = ops->msr_read(ops->ctx, NV9X_MSR_IA32_PAT);
-        /* Preserve slots 0..3 (low 32 bits) and 5..7; program slot 4 (bits 39:32) to WC (0x01). */
-        new_pat = (orig_pat & ~(0xFFULL << 32)) | ((uint64_t)NV9X_MEM_TYPE_WC << 32);
-        ops->msr_write(ops->ctx, NV9X_MSR_IA32_PAT, new_pat);
-        dev->pat_orig_msr = orig_pat;
-        dev->pat_cur_msr = new_pat;
+        if (ops->pte_set_mem_type == NULL) {
+            if ((edx & NV9X_CPUID_FEAT_EDX_MTRR) != 0u &&
+                nv9x_try_mtrr_wc_fallback(dev, ops) == 0) {
+                dev->mtrr_wc_active = 1u;
+                (void)nv9x_log_write(dev, "PAT",
+                                     "no pte_set_mem_type op; MTRR WC fallback active");
+                return 0;
+            }
+            (void)nv9x_log_write(dev, "PAT",
+                                 "WC disabled (no pte_set_mem_type op)");
+            return 0;
+        } else {
+            int pte_rc;
 
-        if (ops->pte_set_mem_type != NULL) {
+            orig_pat = ops->msr_read(ops->ctx, NV9X_MSR_IA32_PAT);
+            /* Preserve slots 0..3 (low 32 bits) and 5..7; program slot 4 (bits 39:32) to WC (0x01). */
+            new_pat = (orig_pat & ~(0xFFULL << 32)) | ((uint64_t)NV9X_MEM_TYPE_WC << 32);
+            ops->msr_write(ops->ctx, NV9X_MSR_IA32_PAT, new_pat);
+            dev->pat_orig_msr = orig_pat;
+            dev->pat_cur_msr = new_pat;
+
             bar1_bytes = (uint8_t *)dev->bar1_lin;
-            (void)ops->pte_set_mem_type(ops->ctx,
-                                        bar1_bytes + NV9X_BAR1_SCANOUT_OFF,
-                                        NV9X_BAR1_SCANOUT_SIZE, NV9X_MEM_TYPE_WC);
-            (void)ops->pte_set_mem_type(ops->ctx,
-                                        bar1_bytes + NV9X_BAR1_DOS_OFF,
-                                        NV9X_BAR1_DOS_SIZE, NV9X_MEM_TYPE_WC);
-            (void)ops->pte_set_mem_type(ops->ctx,
-                                        bar1_bytes + NV9X_BAR1_FLIP_OFF,
-                                        NV9X_BAR1_FLIP_SIZE, NV9X_MEM_TYPE_WC);
-            (void)ops->pte_set_mem_type(ops->ctx,
-                                        bar1_bytes + NV9X_BAR1_LOCKABLE_OFF,
-                                        NV9X_BAR1_LOCKABLE_SIZE, NV9X_MEM_TYPE_WC);
+            pte_rc = ops->pte_set_mem_type(ops->ctx,
+                                           bar1_bytes + NV9X_BAR1_SCANOUT_OFF,
+                                           NV9X_BAR1_SCANOUT_SIZE, NV9X_MEM_TYPE_WC);
+            if (pte_rc == 0) {
+                pte_rc = ops->pte_set_mem_type(ops->ctx,
+                                               bar1_bytes + NV9X_BAR1_DOS_OFF,
+                                               NV9X_BAR1_DOS_SIZE, NV9X_MEM_TYPE_WC);
+            }
+            if (pte_rc == 0) {
+                pte_rc = ops->pte_set_mem_type(ops->ctx,
+                                               bar1_bytes + NV9X_BAR1_FLIP_OFF,
+                                               NV9X_BAR1_FLIP_SIZE, NV9X_MEM_TYPE_WC);
+            }
+            if (pte_rc == 0) {
+                pte_rc = ops->pte_set_mem_type(ops->ctx,
+                                               bar1_bytes + NV9X_BAR1_LOCKABLE_OFF,
+                                               NV9X_BAR1_LOCKABLE_SIZE, NV9X_MEM_TYPE_WC);
+            }
             /* Keep semaphore/notifier tail (0x0FF00000..0x0FFFFFFF) and BAR0 strictly UC. */
-            (void)ops->pte_set_mem_type(ops->ctx,
-                                        bar1_bytes + NV9X_BAR1_UC_OFF,
-                                        NV9X_BAR1_UC_SIZE, NV9X_MEM_TYPE_UC);
-            (void)ops->pte_set_mem_type(ops->ctx,
-                                        dev->bar0_lin,
-                                        NV9X_BAR0_SIZE, NV9X_MEM_TYPE_UC);
-        }
+            if (pte_rc == 0) {
+                pte_rc = ops->pte_set_mem_type(ops->ctx,
+                                               bar1_bytes + NV9X_BAR1_UC_OFF,
+                                               NV9X_BAR1_UC_SIZE, NV9X_MEM_TYPE_UC);
+            }
+            if (pte_rc == 0) {
+                pte_rc = ops->pte_set_mem_type(ops->ctx,
+                                               dev->bar0_lin,
+                                               NV9X_BAR0_SIZE, NV9X_MEM_TYPE_UC);
+            }
 
-        dev->pat_wc_active = 1u;
-        (void)nv9x_log_write(dev, "PAT",
-                             "IA32_PAT 0x%016llX -> 0x%016llX (BAR1 0..255M WC, tail+BAR0 UC)",
-                             (unsigned long long)orig_pat,
-                             (unsigned long long)new_pat);
-        return 0;
+            if (pte_rc == 0) {
+                dev->pat_wc_active = 1u;
+                (void)nv9x_log_write(dev, "PAT",
+                                     "IA32_PAT 0x%016llX -> 0x%016llX (BAR1 0..255M WC, tail+BAR0 UC)",
+                                     (unsigned long long)orig_pat,
+                                     (unsigned long long)new_pat);
+                return 0;
+            }
+
+            /* Roll back PAT MSR and keep BAR1/BAR0 UC so WC is never falsely advertised. */
+            ops->msr_write(ops->ctx, NV9X_MSR_IA32_PAT, orig_pat);
+            dev->pat_cur_msr = orig_pat;
+            (void)ops->pte_set_mem_type(ops->ctx, dev->bar1_lin,
+                                        NV9X_BAR1_SIZE, NV9X_MEM_TYPE_UC);
+            (void)ops->pte_set_mem_type(ops->ctx, dev->bar0_lin,
+                                        NV9X_BAR0_SIZE, NV9X_MEM_TYPE_UC);
+            (void)nv9x_log_write(dev, "PAT",
+                                 "WC disabled (pte_set_mem_type failed rc=%d)", pte_rc);
+            return 0;
+        }
     }
 
     if ((edx & NV9X_CPUID_FEAT_EDX_MTRR) != 0u &&

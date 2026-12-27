@@ -110,6 +110,11 @@ static void mock_pci_write32(void *ctx, uint8_t bus, uint8_t dev, uint8_t fn,
         uint32_t reg = d->bar_reg_off[b];
         if (offset == reg) {
             if (val == 0xFFFFFFFFu) {
+                uint16_t cmd = (uint16_t)(mock_read_le32(&d->cfg[NV9X_PCI_REG_COMMAND]) & 0xFFFFu);
+                hw->bar_probe_writes += 1u;
+                if ((cmd & (NV9X_PCI_CMD_IO | NV9X_PCI_CMD_MEM)) != 0u) {
+                    hw->bar_probe_decode_active_writes += 1u;
+                }
                 d->bar_sizing_lo[b] = 1u;
             } else {
                 uint32_t type_bits = d->bar_is_64[b] ? 0x04u : 0x00u;
@@ -125,6 +130,11 @@ static void mock_pci_write32(void *ctx, uint8_t bus, uint8_t dev, uint8_t fn,
         }
         if (d->bar_is_64[b] && offset == reg + 4u) {
             if (val == 0xFFFFFFFFu) {
+                uint16_t cmd = (uint16_t)(mock_read_le32(&d->cfg[NV9X_PCI_REG_COMMAND]) & 0xFFFFu);
+                hw->bar_probe_writes += 1u;
+                if ((cmd & (NV9X_PCI_CMD_IO | NV9X_PCI_CMD_MEM)) != 0u) {
+                    hw->bar_probe_decode_active_writes += 1u;
+                }
                 d->bar_sizing_hi[b] = 1u;
             } else {
                 d->bar_sizing_hi[b] = 0u;
@@ -271,6 +281,11 @@ static int mock_pte_set_mem_type(void *ctx, void *lin_base, uint32_t size,
     uint64_t lin = (uint64_t)(uintptr_t)lin_base;
     uint64_t phys = 0ULL;
     uint32_t i;
+
+    hw->pte_call_count += 1u;
+    if (hw->pte_fail_on_call != 0u && hw->pte_call_count == hw->pte_fail_on_call) {
+        return (hw->pte_fail_rc != 0) ? hw->pte_fail_rc : -EIO;
+    }
 
     for (i = 0u; i < NV9X_MOCK_MAX_MAPS; ++i) {
         if (hw->maps[i].valid != 0u &&

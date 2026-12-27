@@ -79,7 +79,7 @@ extern "C" {
 #define NV9X_PCI_CMD_IO             0x0001u
 #define NV9X_PCI_CMD_MEM            0x0002u
 #define NV9X_PCI_CMD_BUSMASTER      0x0004u
-#define NV9X_PCI_CMD_VGA_PAL        0x0020u
+#define NV9X_PCI_CMD_VGA_PAL_SNOOP  0x0020u /* VGA Palette Snoop (NOT bridge VGA Enable 0x3E bit 3). */
 
 #define NV9X_PCI_CLASS_DISPLAY      0x03u
 #define NV9X_PCI_SUBCLASS_VGA       0x00u
@@ -136,6 +136,11 @@ typedef struct nv9x_vxd_ops {
                              uint32_t bar_index);
     uint64_t (*pci_bar_size)(void *ctx, uint8_t bus, uint8_t dev, uint8_t fn,
                              uint32_t bar_index);
+    /*
+     * Bridge/ConfigMg primary VGA Enable check (PCI-to-PCI Bridge Control 0x3E
+     * bit 3 = 0x0008). Production Win98 SE VxD must implement this callback
+     * rather than relying on the legacy Command bit 5 (VGA_PAL_SNOOP) fallback.
+     */
     int      (*pci_is_vga_enabled)(void *ctx, uint8_t bus, uint8_t dev, uint8_t fn);
 
     /* Physical-to-linear mapping (VMM _MapPhysToLinear). */
