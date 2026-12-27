@@ -711,8 +711,11 @@ static void test_drv_swap_buffers_emits_c7b5_and_wgl_swap_interval(void)
     void *proc;
     int (*swap_interval_fn)(int);
     int (*get_swap_interval_fn)(void);
-    const char *(*get_wgl_ext_fn)(void);
-    const unsigned char *(*get_gl_str_fn)(unsigned int);
+    const char *(NV9X_GL_API *get_wgl_ext_arb_fn)(nv9x_gl_hdc_t);
+    const char *(NV9X_GL_API *get_wgl_ext_fn)(void);
+    const unsigned char *(NV9X_GL_API *get_gl_str_fn)(unsigned int);
+    void *proc_arb;
+    void *proc_ext;
     pb_method_entry_t log[32];
     size_t log_n;
     uint32_t val = 0u;
@@ -756,18 +759,23 @@ static void test_drv_swap_buffers_emits_c7b5_and_wgl_swap_interval(void)
     proc = (void *)DrvGetProcAddress("wglGetSwapIntervalEXT");
     assert(proc != NULL);
     get_swap_interval_fn = (int (*)(void))proc;
-    proc = (void *)DrvGetProcAddress("wglGetExtensionsStringARB");
-    assert(proc != NULL);
-    get_wgl_ext_fn = (const char *(*)(void))proc;
+    proc_arb = (void *)DrvGetProcAddress("wglGetExtensionsStringARB");
+    assert(proc_arb != NULL);
+    get_wgl_ext_arb_fn = (const char *(NV9X_GL_API *)(nv9x_gl_hdc_t))proc_arb;
+    proc_ext = (void *)DrvGetProcAddress("wglGetExtensionsStringEXT");
+    assert(proc_ext != NULL);
+    assert(proc_arb != proc_ext); /* distinct __stdcall arity (ret 4 vs ret) */
+    get_wgl_ext_fn = (const char *(NV9X_GL_API *)(void))proc_ext;
     proc = (void *)DrvGetProcAddress("glGetString");
     assert(proc != NULL);
-    get_gl_str_fn = (const unsigned char *(*)(unsigned int))proc;
+    get_gl_str_fn = (const unsigned char *(NV9X_GL_API *)(unsigned int))proc;
     assert(DrvGetProcAddress("glNonExistentNV9X") == NULL);
 
     assert(swap_interval_fn(0) == 1);
     assert(get_swap_interval_fn() == 0);
     assert(swap_interval_fn(1) == 1);
     assert(get_swap_interval_fn() == 1);
+    assert(strstr(get_wgl_ext_arb_fn(hdc), "WGL_EXT_swap_control") != NULL);
     assert(strstr(get_wgl_ext_fn(), "WGL_EXT_swap_control") != NULL);
     assert(strcmp((const char *)get_gl_str_fn(0x1F02u), "2.1.0 NV9X") == 0);
     assert(strlen((const char *)get_gl_str_fn(0x1F03u)) < 4096u);

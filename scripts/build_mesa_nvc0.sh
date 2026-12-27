@@ -196,5 +196,4 @@ meson "${MESON_ARGS[@]}"
 echo "[mesa-nvc0] Building Gallium nouveau/nvc0 ..."
 ninja -C "${BUILD_DIR}"
 
-echo "[mesa-nvc0] Linking NVGL9X.DLL winsys glue from ${REPO_ROOT}/src/gl ..."
-echo "[mesa-nvc0] Complete. Stage resulting mesa nvc0 ICD alongside ${OUT_DIR}/NVGL9X.DLL."
+echo "[mesa-nvc0] Mesa nvc0 build complete; link resulting libgallium_wgl / stw_icd objects against ${REPO_ROOT}/src/gl/nvgl9x_winsys.c to produce Mesa-backed ${OUT_DIR}/NVGL9X.DLL."

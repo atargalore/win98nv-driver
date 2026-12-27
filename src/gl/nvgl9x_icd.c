@@ -213,6 +213,12 @@ int NV9X_GL_API nv9x_wgl_get_swap_interval_ext(void)
     return (int)nv9x_gl_winsys_get_swap_interval(ws);
 }
 
+const char *NV9X_GL_API nv9x_wgl_get_extensions_string_arb(nv9x_gl_hdc_t hdc)
+{
+    (void)hdc;
+    return NV9X_GL_WGL_EXTENSIONS;
+}
+
 const char *NV9X_GL_API nv9x_wgl_get_extensions_string_ext(void)
 {
     return NV9X_GL_WGL_EXTENSIONS;
@@ -443,8 +449,10 @@ nv9x_gl_proc_t NV9X_GL_API DrvGetProcAddress(const char *lpszProc)
     if (strcmp(lpszProc, "wglGetSwapIntervalEXT") == 0) {
         return (nv9x_gl_proc_t)(uintptr_t)&nv9x_wgl_get_swap_interval_ext;
     }
-    if (strcmp(lpszProc, "wglGetExtensionsStringARB") == 0 ||
-        strcmp(lpszProc, "wglGetExtensionsStringEXT") == 0) {
+    if (strcmp(lpszProc, "wglGetExtensionsStringARB") == 0) {
+        return (nv9x_gl_proc_t)(uintptr_t)&nv9x_wgl_get_extensions_string_arb;
+    }
+    if (strcmp(lpszProc, "wglGetExtensionsStringEXT") == 0) {
         return (nv9x_gl_proc_t)(uintptr_t)&nv9x_wgl_get_extensions_string_ext;
     }
     if (strcmp(lpszProc, "glGetString") == 0) {

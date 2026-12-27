@@ -253,6 +253,7 @@ const nv9x_gl_winsys_t *nv9x_gl_icd_get_winsys(void);
 const unsigned char    *NV9X_GL_API nv9x_gl_get_string(unsigned int name);
 int                     NV9X_GL_API nv9x_wgl_swap_interval_ext(int interval);
 int                     NV9X_GL_API nv9x_wgl_get_swap_interval_ext(void);
+const char             *NV9X_GL_API nv9x_wgl_get_extensions_string_arb(nv9x_gl_hdc_t hdc);
 const char             *NV9X_GL_API nv9x_wgl_get_extensions_string_ext(void);
 
 /* 12 standard Windows WGL ICD exports (exported undecorated via nvgl9x.def). */
