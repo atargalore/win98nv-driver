@@ -41,6 +41,8 @@ VXD_SRCS := \
 	src/vxd/gsp_radix3.c \
 	src/vxd/gsp_boot_rpc.c \
 	src/vxd/nvdisplay.c \
+	src/vxd/dos_3d_blit.c \
+	src/vxd/minivdd_vga.c \
 	src/vxd/vxd_main.c
 
 VXD_OBJS := $(patsubst %.c,$(OW_OBJ_DIR)/%.obj,$(notdir $(VXD_SRCS))) $(OW_OBJ_DIR)/vxd_entry.obj
@@ -73,6 +75,12 @@ $(OW_OBJ_DIR)/gsp_boot_rpc.obj: src/vxd/gsp_boot_rpc.c src/vxd/vxd_platform.h in
 	$(WCC386) $(VXD_CFLAGS) -fo=$@ $<
 
 $(OW_OBJ_DIR)/nvdisplay.obj: src/vxd/nvdisplay.c src/vxd/vxd_platform.h | $(OW_OBJ_DIR)
+	$(WCC386) $(VXD_CFLAGS) -fo=$@ $<
+
+$(OW_OBJ_DIR)/dos_3d_blit.obj: src/vxd/dos_3d_blit.c src/vxd/vxd_platform.h include/nv9x_pushbuf.h | $(OW_OBJ_DIR)
+	$(WCC386) $(VXD_CFLAGS) -fo=$@ $<
+
+$(OW_OBJ_DIR)/minivdd_vga.obj: src/vxd/minivdd_vga.c src/vxd/vxd_platform.h | $(OW_OBJ_DIR)
 	$(WCC386) $(VXD_CFLAGS) -fo=$@ $<
 
 $(OW_OBJ_DIR)/vxd_main.obj: src/vxd/vxd_main.c src/vxd/vxd_platform.h | $(OW_OBJ_DIR)

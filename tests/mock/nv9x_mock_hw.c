@@ -984,6 +984,8 @@ static void mock_bar1_write(void *ctx, void *bar1_lin, uint32_t offset,
     nv9x_mock_hw_t *hw = (nv9x_mock_hw_t *)ctx;
     uint32_t cur_base = NV9X_BAR1_SCANOUT_OFF + NV9X_DISP_CURSOR_OFF;
     uint32_t cur_bytes = (uint32_t)sizeof(hw->bar1_cursor_shadow);
+    uint32_t dos_base = NV9X_BAR1_DOS_OFF;
+    uint32_t dos_bytes = (uint32_t)sizeof(hw->bar1_dos_shadow);
 
     (void)bar1_lin;
     hw->bar1_write_count += 1u;
@@ -993,6 +995,15 @@ static void mock_bar1_write(void *ctx, void *bar1_lin, uint32_t offset,
         (offset - cur_base) < cur_bytes &&
         len <= (cur_bytes - (offset - cur_base))) {
         memcpy(hw->bar1_cursor_shadow + (offset - cur_base), src, len);
+    }
+    if (offset >= dos_base && offset < dos_base + NV9X_BAR1_DOS_SIZE) {
+        hw->bar1_dos_write_count += 1u;
+        hw->bar1_dos_last_off = offset;
+        hw->bar1_dos_last_len = len;
+        if (src != NULL && (offset - dos_base) < dos_bytes &&
+            len <= (dos_bytes - (offset - dos_base))) {
+            memcpy(hw->bar1_dos_shadow + (offset - dos_base), src, len);
+        }
     }
 }
 

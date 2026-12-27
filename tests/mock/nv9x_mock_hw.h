@@ -235,6 +235,12 @@ struct nv9x_mock_hw {
     uint32_t               bar1_last_write_off;
     uint32_t               bar1_last_write_len;
     uint8_t                bar1_cursor_shadow[NV9X_CURSOR_DIM * NV9X_CURSOR_DIM * 4u];
+
+    /* Task 6: BAR1 DOS shadow capture (0x02000000..0x0203FFFF, 4 x 64 KB planes) */
+    uint32_t               bar1_dos_write_count;
+    uint32_t               bar1_dos_last_off;
+    uint32_t               bar1_dos_last_len;
+    uint8_t                bar1_dos_shadow[NV9X_DOS_PLANE_COUNT * NV9X_DOS_PLANE_SIZE];
 };
 
 void     nv9x_mock_hw_init(nv9x_mock_hw_t *hw, uint16_t pci_dev_id,

@@ -124,9 +124,20 @@ int nv9x_vxd_init_to_stage(nv9x_device_t *dev, uint32_t max_stage)
         return 0;
     }
 
-    /* Stage 7 (FULL / MiniVDD / VBE) wired by Tasks 6-7. */
-    (void)nv9x_log_write(dev, "INIT",
-                         "stages > 6 not wired yet (requested=%u)", max_stage);
+    /* Stage 7: Minimal 3D blit/CLUT channel and MiniVDD VGA/Mode-X hook. */
+    if (dev->init_stage < NV9X_STAGE_FULL) {
+        rc = nv9x_dos3d_init(dev);
+        if (rc != 0) {
+            return rc;
+        }
+        rc = nv9x_minivdd_init(dev);
+        if (rc != 0) {
+            nv9x_dos3d_destroy(dev);
+            return rc;
+        }
+        dev->init_stage = NV9X_STAGE_FULL;
+    }
+    (void)nv9x_log_write(dev, "INIT", "BringupStage=7 FULL ready");
     return 0;
 }
 
@@ -135,6 +146,7 @@ int nv9x_vxd_system_exit(nv9x_device_t *dev)
     if (dev == NULL) {
         return -EINVAL;
     }
+    nv9x_dos3d_destroy(dev);
     nv9x_disp_destroy(dev);
     return nv9x_gsp_warm_unload(dev, NV9X_WARM_UNLOAD_TIMEOUT_MS);
 }
@@ -561,6 +573,74 @@ static int nv9x_ioctl_set_gamma_lut(nv9x_device_t *dev,
     return nv9x_disp_set_gamma_lut(dev, (const nv9x_gamma_lut_t *)in_buf);
 }
 
+static int nv9x_ioctl_dos_state(nv9x_device_t *dev,
+                                const void *in_buf, uint32_t in_len,
+                                void *out_buf, uint32_t out_len,
+                                uint32_t *bytes_ret)
+{
+    nv9x_dos_state_req_t req;
+    nv9x_dos_state_t *dos;
+    int rc = 0;
+
+    if (in_buf == NULL || in_len < (uint32_t)sizeof(req)) {
+        return -EINVAL;
+    }
+    memcpy(&req, in_buf, sizeof(req));
+    req.status = 0u;
+
+    switch (req.op) {
+    case NV9X_DOS_OP_QUERY:
+        dos = nv9x_dos_acquire(dev);
+        if (dos == NULL) {
+            return -ENOSPC;
+        }
+        req.vm_id = dos->active_vm_id;
+        req.mode = (uint32_t)dos->current_mode;
+        req.width = dos->cur_width;
+        req.height = dos->cur_height;
+        req.bpp = dos->cur_bpp;
+        req.flags = (dos->dos3d_ready ? 1u : 0u) |
+                    (dos->in_dos_fullscreen ? 2u : 0u) |
+                    (dos->unchained ? 4u : 0u) |
+                    (dos->vdd_registered ? 8u : 0u);
+        break;
+    case NV9X_DOS_OP_FOCUS_SWITCH:
+        rc = nv9x_minivdd_focus_switch(dev, req.vm_id,
+                                       ((req.flags & 1u) != 0u) ? 1 : 0);
+        break;
+    case NV9X_DOS_OP_SET_MODE: {
+        nv9x_x86_regs_t regs;
+        memset(&regs, 0, sizeof(regs));
+        if (req.mode >= 0x100u) {
+            regs.eax = 0x4F02u;
+            regs.ebx = req.mode;
+        } else {
+            regs.eax = req.mode & 0xFFu;
+        }
+        rc = nv9x_minivdd_int10(dev, &regs);
+        break;
+    }
+    case NV9X_DOS_OP_PRESENT: {
+        uint32_t dst_w = (dev->active_width > 0u) ? dev->active_width : 1024u;
+        uint32_t dst_h = (dev->active_height > 0u) ? dev->active_height : 768u;
+        rc = nv9x_dos3d_present_frame(dev, req.width, req.height,
+                                      req.mode, dst_w, dst_h);
+        break;
+    }
+    default:
+        return -EINVAL;
+    }
+
+    req.status = (rc == 0) ? 0u : (uint32_t)(-rc);
+    if (out_buf != NULL && out_len >= (uint32_t)sizeof(req)) {
+        memcpy(out_buf, &req, sizeof(req));
+        if (bytes_ret != NULL) {
+            *bytes_ret = (uint32_t)sizeof(req);
+        }
+    }
+    return rc;
+}
+
 int nv9x_vxd_ioctl(nv9x_device_t *dev, uint32_t pid, uint32_t code,
                    const void *in_buf, uint32_t in_len,
                    void *out_buf, uint32_t out_len, uint32_t *bytes_ret)
@@ -621,6 +701,9 @@ int nv9x_vxd_ioctl(nv9x_device_t *dev, uint32_t pid, uint32_t code,
         return nv9x_ioctl_blit_2d(dev, pid, in_buf, in_len);
     case NV9X_IOCTL_SET_GAMMA_LUT:
         return nv9x_ioctl_set_gamma_lut(dev, in_buf, in_len);
+    case NV9X_IOCTL_DOS_STATE:
+        return nv9x_ioctl_dos_state(dev, in_buf, in_len,
+                                    out_buf, out_len, bytes_ret);
     default:
         return -ENOSYS;
     }

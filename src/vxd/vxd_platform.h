@@ -915,6 +915,171 @@ int      nv9x_disp_list_modes(const nv9x_device_t *dev,
 int      nv9x_disp_get_mode(const nv9x_device_t *dev,
                             nv9x_mode_info_t *out_mode);
 
+/* ------------------------------------------------------------------ */
+/* Task 6: Minimal 3D Blit/CLUT Channel & MiniVDD VGA/Mode-X          */
+/* ------------------------------------------------------------------ */
+
+#define NV9X_DOS_KERNEL_PID             0u
+#define NV9X_DOS_PLANE_COUNT            4u
+#define NV9X_DOS_PLANE_SIZE             65536u
+#define NV9X_DOS_TEXT_MEM_SIZE          32768u
+#define NV9X_DOS_PB_SCRATCH_DWORDS      128u
+#define NV9X_DOS_SPH_SIZE               80u
+#define NV9X_DOS_POOL_SLOTS             4u
+#define NV9X_DOS_VBLANK_THRESHOLD_MILLI 890u /* ~11% vblank window in 70 Hz frame */
+
+/* DOS frame formats consumed by nv9x_dos3d_present_frame. */
+#define NV9X_DOS_FMT_TEXT_4BPP          0u
+#define NV9X_DOS_FMT_INDEXED_8          1u
+#define NV9X_DOS_FMT_MODEX_PLANAR       2u
+#define NV9X_DOS_FMT_RGB555             3u
+#define NV9X_DOS_FMT_RGB565             4u
+#define NV9X_DOS_FMT_RGB888             5u
+#define NV9X_DOS_FMT_XRGB8888           6u
+
+/*
+ * Symbolic minimal-blit 3D method offsets on NV9X_SUBC_3D (0xC797 / 0xC997).
+ * NV9X_METH_SET_OBJECT (0x0000u) is hardware-verified across all classes.
+ */
+#define NV9X_DOS3D_METH_SET_VS_ADDR_HI  0x0200u
+#define NV9X_DOS3D_METH_SET_VS_ADDR_LO  0x0204u
+#define NV9X_DOS3D_METH_SET_FS_ADDR_HI  0x0208u
+#define NV9X_DOS3D_METH_SET_FS_ADDR_LO  0x020Cu
+#define NV9X_DOS3D_METH_SET_SRC_ADDR_HI 0x0300u
+#define NV9X_DOS3D_METH_SET_SRC_ADDR_LO 0x0304u
+#define NV9X_DOS3D_METH_SET_SRC_DIM     0x0308u
+#define NV9X_DOS3D_METH_SET_SRC_FMT     0x030Cu
+#define NV9X_DOS3D_METH_SET_START_OFF   0x0310u
+#define NV9X_DOS3D_METH_SET_DST_ADDR_HI 0x0320u
+#define NV9X_DOS3D_METH_SET_DST_ADDR_LO 0x0324u
+#define NV9X_DOS3D_METH_SET_DST_DIM     0x0328u
+#define NV9X_DOS3D_METH_SET_VP_ORIGIN   0x0330u
+#define NV9X_DOS3D_METH_SET_VP_SIZE     0x0334u
+#define NV9X_DOS3D_METH_SET_FILTER      0x0338u
+#define NV9X_DOS3D_METH_SET_DIRTY_PAGES 0x033Cu
+#define NV9X_DOS3D_METH_SET_CLUT_GEN    0x0340u
+#define NV9X_DOS3D_METH_DRAW_QUAD       0x0380u
+
+typedef struct nv9x_dos_rect {
+    uint32_t x;
+    uint32_t y;
+    uint32_t w;
+    uint32_t h;
+} nv9x_dos_rect_t;
+
+typedef struct nv9x_dos_state {
+    void            *owner;
+    uint8_t          dos3d_ready;
+    uint8_t          minivdd_ready;
+    uint8_t          vdd_registered;
+    uint8_t          in_dos_fullscreen;
+    uint8_t          unchained;
+    uint8_t          current_mode;
+    uint8_t          active_page;
+    uint8_t          dac_dirty;
+    uint8_t          ac_flip_flop;
+    uint8_t          ac_idx;
+    uint8_t          seq_idx;
+    uint8_t          gc_idx;
+    uint8_t          crtc_idx;
+    uint8_t          misc_out;
+    uint8_t          dac_rd_idx;
+    uint8_t          dac_rd_comp;
+    uint8_t          dac_wr_idx;
+    uint8_t          dac_wr_comp;
+    uint8_t          dac_state;
+    uint8_t          dirty_any;
+    uint8_t          dirty_plane_mask;
+    uint8_t          hsync_phase;
+    uint8_t          char_height;
+    uint8_t          text_rows;
+    uint8_t          text_cols;
+    uint8_t          sm_arch;
+    uint8_t          pad0[2];
+
+    uint16_t         dirty_page_mask[NV9X_DOS_PLANE_COUNT];
+
+    uint32_t         active_vm_id;
+    uint32_t         cls_3d;
+    uint32_t         chan_handle;
+    uint32_t         fb_bo_handle;
+    uint64_t         fb_gpu_va;
+    uint64_t         fb_vram_off;
+    uint32_t         shader_bo_handle;
+    uint64_t         shader_vs_gpu_va;
+    uint64_t         shader_fs_gpu_va;
+    uint32_t         shader_vram_off;
+    uint32_t         dos_bar1_off;
+    uint32_t         active_scanout_off;
+
+    uint32_t         cur_width;
+    uint32_t         cur_height;
+    uint32_t         cur_bpp;
+    uint32_t         cur_fmt;
+    uint32_t         display_start_addr;
+    uint32_t         display_start_byte_off;
+    uint32_t         last_presented_start_off;
+
+    uint32_t         present_count;
+    uint32_t         unswizzle_count;
+    uint32_t         page_flip_count;
+    uint32_t         focus_switch_count;
+    uint32_t         desktop_restored_count;
+    uint32_t         dac_generation;
+    uint32_t         last_pb_dwords;
+    uint32_t         last_cls_3d;
+    uint32_t         last_dirty_plane_mask;
+    uint32_t         last_dirty_page_union;
+    uint64_t         last_fence;
+    uint64_t         virtual_tick_ms;
+    uint32_t         last_retrace_status;
+    uint32_t         pad1;
+
+    nv9x_dos_rect_t  last_viewport;
+    uint32_t         last_src_w;
+    uint32_t         last_src_h;
+    uint32_t         last_src_fmt;
+    uint32_t         last_dst_w;
+    uint32_t         last_dst_h;
+    uint32_t         vbe_bank_idx;
+    uint32_t         vbe_pitch_bytes;
+
+    uint8_t          seq[8];
+    uint8_t          gc[16];
+    uint8_t          crtc[32];
+    uint8_t          ac[24];
+    uint8_t          cursor_row[8];
+    uint8_t          cursor_col[8];
+    uint8_t          dac_lut[256][3];
+
+    /* Scratch buffers kept off the Ring-0 stack. */
+    uint32_t         pb_scratch[NV9X_DOS_PB_SCRATCH_DWORDS];
+    nv9x_gamma_lut_t gamma_restore_scratch;
+    uint8_t          text_mem[NV9X_DOS_TEXT_MEM_SIZE];
+    uint8_t          planes[NV9X_DOS_PLANE_COUNT][NV9X_DOS_PLANE_SIZE];
+} nv9x_dos_state_t;
+
+nv9x_dos_state_t *nv9x_dos_acquire(nv9x_device_t *dev);
+int               nv9x_dos3d_init(nv9x_device_t *dev);
+void              nv9x_dos3d_destroy(nv9x_device_t *dev);
+void              nv9x_dos_compute_viewport(uint32_t src_w, uint32_t src_h,
+                                            uint32_t dst_w, uint32_t dst_h,
+                                            uint32_t scaling_mode,
+                                            nv9x_dos_rect_t *out_rect);
+int               nv9x_dos3d_present_frame(nv9x_device_t *dev,
+                                           uint32_t src_w, uint32_t src_h,
+                                           uint32_t fmt,
+                                           uint32_t dst_w, uint32_t dst_h);
+
+int               nv9x_minivdd_init(nv9x_device_t *dev);
+int               nv9x_minivdd_int10(nv9x_device_t *dev, nv9x_x86_regs_t *r);
+uint8_t           nv9x_minivdd_io_in(nv9x_device_t *dev, uint16_t port);
+void              nv9x_minivdd_io_out(nv9x_device_t *dev, uint16_t port, uint8_t val);
+void              nv9x_minivdd_vga_write8(nv9x_device_t *dev, uint32_t offset, uint8_t val);
+uint8_t           nv9x_minivdd_vga_read8(nv9x_device_t *dev, uint32_t offset);
+int               nv9x_minivdd_focus_switch(nv9x_device_t *dev, uint32_t vm_id,
+                                            int to_dos_fullscreen);
+
 #ifdef __cplusplus
 }
 #endif

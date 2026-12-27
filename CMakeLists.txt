@@ -25,6 +25,8 @@ add_library(nv9x_vxd_core STATIC
     src/vxd/gsp_radix3.c
     src/vxd/gsp_boot_rpc.c
     src/vxd/nvdisplay.c
+    src/vxd/dos_3d_blit.c
+    src/vxd/minivdd_vga.c
     src/vxd/vxd_main.c
 )
 target_include_directories(nv9x_vxd_core PUBLIC
@@ -85,4 +87,10 @@ if(NV9X_BUILD_TESTS AND NOT CMAKE_CROSSCOMPILING)
     )
     target_link_libraries(test_m1_nvdisplay_and_drv16 PRIVATE nv9x_vxd_core nv9x_mock_hw)
     add_test(NAME test_m1_nvdisplay_and_drv16 COMMAND test_m1_nvdisplay_and_drv16)
+
+    add_executable(test_m2_minivdd_vga
+        tests/test_m2_minivdd_vga.c
+    )
+    target_link_libraries(test_m2_minivdd_vga PRIVATE nv9x_vxd_core nv9x_mock_hw)
+    add_test(NAME test_m2_minivdd_vga COMMAND test_m2_minivdd_vga)
 endif()
