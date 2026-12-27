@@ -1,6 +1,8 @@
 # Build and staging directories
 build/
 dist/
+.worktrees/
+.superpowers/
 
 # Proprietary NVIDIA firmware blobs (never commit)
 *.bin
