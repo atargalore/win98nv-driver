@@ -591,6 +591,779 @@ uint32_t nv9x_dd_update_overlay(nv9x_dd_ctx_t *ctx,
                                 uint32_t flags, uint32_t color_key,
                                 uint32_t *out_ddhal_rc);
 
+/* ------------------------------------------------------------------ */
+/* Direct3D 3-8.1 HAL, Hardware T&L, TIC/TSC Pools, and DP2 / Execute */
+/* ------------------------------------------------------------------ */
+
+/* Direct3D D3DDEVCAPS_* flags (matches d3d8caps.h / ddk/d3dhal.h). */
+#define NV9X_D3DDEVCAPS_EXECUTESYSTEMMEMORY   0x00000010u
+#define NV9X_D3DDEVCAPS_EXECUTEVIDEOMEMORY    0x00000020u
+#define NV9X_D3DDEVCAPS_TLVERTEXSYSTEMMEMORY  0x00000040u
+#define NV9X_D3DDEVCAPS_TLVERTEXVIDEOMEMORY   0x00000080u
+#define NV9X_D3DDEVCAPS_TEXTURESYSTEMMEMORY   0x00000100u
+#define NV9X_D3DDEVCAPS_TEXTUREVIDEOMEMORY    0x00000200u
+#define NV9X_D3DDEVCAPS_DRAWPRIMTLVERTEX      0x00000400u
+#define NV9X_D3DDEVCAPS_CANRENDERAFTERFLIP    0x00000800u
+#define NV9X_D3DDEVCAPS_TEXTURENONLOCALVIDMEM 0x00001000u
+#define NV9X_D3DDEVCAPS_DRAWPRIMITIVES2       0x00002000u
+#define NV9X_D3DDEVCAPS_DRAWPRIMITIVES2EX     0x00008000u
+#define NV9X_D3DDEVCAPS_HWTRANSFORMANDLIGHT   0x00010000u
+#define NV9X_D3DDEVCAPS_CANBLTSYSONNONLOCAL   0x00020000u
+#define NV9X_D3DDEVCAPS_HWRASTERIZATION       0x00080000u
+#define NV9X_D3DDEVCAPS_PUREDEVICE            0x00100000u
+#define NV9X_D3DDEVCAPS_HWVERTEXBUFFER        0x02000000u
+#define NV9X_D3DDEVCAPS_HWINDEXBUFFER         0x04000000u
+
+/* Direct3D D3DVTXPCAPS_* subset. */
+#define NV9X_D3DVTXPCAPS_TEXGEN               0x00000001u
+#define NV9X_D3DVTXPCAPS_MATERIALSOURCE7      0x00000002u
+#define NV9X_D3DVTXPCAPS_DIRECTIONALLIGHTS    0x00000008u
+#define NV9X_D3DVTXPCAPS_POSITIONALLIGHTS     0x00000010u
+#define NV9X_D3DVTXPCAPS_LOCALVIEWER          0x00000020u
+#define NV9X_D3DVTXPCAPS_TWEENING             0x00000040u
+
+/* Direct3D D3DPRASTERCAPS_* / D3DPTEXTURECAPS_* / D3DPTFILTERCAPS_* subset. */
+#define NV9X_D3DPRASTERCAPS_MIPMAPLODBIAS     0x00002000u
+#define NV9X_D3DPRASTERCAPS_ZTEST             0x00000010u
+#define NV9X_D3DPRASTERCAPS_FOGVERTEX         0x00000080u
+#define NV9X_D3DPRASTERCAPS_FOGTABLE          0x00000100u
+#define NV9X_D3DPRASTERCAPS_WFOG              0x00100000u
+#define NV9X_D3DPRASTERCAPS_ANISOTROPY        0x00020000u
+#define NV9X_D3DPRASTERCAPS_WBUFFER           0x00040000u
+
+#define NV9X_D3DPTEXTURECAPS_PERSPECTIVE      0x00000001u
+#define NV9X_D3DPTEXTURECAPS_ALPHA            0x00000004u
+#define NV9X_D3DPTEXTURECAPS_MIPMAP           0x00004000u
+
+#define NV9X_D3DPTFILTERCAPS_MINFPOINT        0x00000100u
+#define NV9X_D3DPTFILTERCAPS_MINFLINEAR       0x00000200u
+#define NV9X_D3DPTFILTERCAPS_MINFANISOTROPIC  0x00000400u
+#define NV9X_D3DPTFILTERCAPS_MIPFPOINT        0x00010000u
+#define NV9X_D3DPTFILTERCAPS_MIPFLINEAR       0x00020000u
+#define NV9X_D3DPTFILTERCAPS_MAGFPOINT        0x01000000u
+#define NV9X_D3DPTFILTERCAPS_MAGFLINEAR       0x02000000u
+#define NV9X_D3DPTFILTERCAPS_MAGFANISOTROPIC  0x04000000u
+
+/* Direct3D FVF bits used by DP2 / DX3 HAL. */
+#define NV9X_D3DFVF_POSITION_MASK             0x0000000Eu
+#define NV9X_D3DFVF_XYZ                       0x00000002u
+#define NV9X_D3DFVF_XYZRHW                    0x00000004u
+#define NV9X_D3DFVF_XYZB1                     0x00000006u
+#define NV9X_D3DFVF_XYZB2                     0x00000008u
+#define NV9X_D3DFVF_XYZB3                     0x0000000Au
+#define NV9X_D3DFVF_XYZB4                     0x0000000Cu
+#define NV9X_D3DFVF_XYZB5                     0x0000000Eu
+#define NV9X_D3DFVF_NORMAL                    0x00000010u
+#define NV9X_D3DFVF_PSIZE                     0x00000020u
+#define NV9X_D3DFVF_DIFFUSE                   0x00000040u
+#define NV9X_D3DFVF_SPECULAR                  0x00000080u
+#define NV9X_D3DFVF_TEXCOUNT_MASK             0x00000F00u
+#define NV9X_D3DFVF_TEXCOUNT_SHIFT            8u
+#define NV9X_D3DFVF_LASTBETA_UBYTE4           0x00001000u
+
+/* Shader version tokens reported in caps. */
+#define NV9X_D3DVS_VERSION_1_1                0xFFFE0101u
+#define NV9X_D3DPS_VERSION_1_4                0xFFFF0104u
+
+/* Direct3D hardware limits & static pool capacities. */
+#define NV9X_D3D_MAX_ACTIVE_LIGHTS            8u
+#define NV9X_D3D_MAX_CLIP_PLANES              6u
+#define NV9X_D3D_MAX_BLEND_MATRICES           4u
+#define NV9X_D3D_MAX_BLEND_MATRIX_INDEX       255u
+#define NV9X_D3D_MAX_STREAMS                  16u
+#define NV9X_D3D_MAX_STREAM_STRIDE            256u
+#define NV9X_D3D_MAX_TSS_STAGES               8u
+#define NV9X_D3D_MAX_RS_INDEX                 256u
+#define NV9X_D3D_MAX_TSS_INDEX                32u
+#define NV9X_D3D_MAX_VS_CONSTS                96u
+#define NV9X_D3D_MAX_PS_CONSTS                8u
+#define NV9X_D3D_MAX_SHADERS                  64u
+#define NV9X_D3D_MAX_STATEBLOCKS              16u
+#define NV9X_D3D_MAX_DX3_MATRICES             16u
+#define NV9X_D3D_PB_CAP_DWORDS                4096u
+
+/* TIC (4096 entries) & TSC (256 entries) descriptor pool capacities (32 B each). */
+#define NV9X_TIC_POOL_ENTRIES                 4096u
+#define NV9X_TSC_POOL_ENTRIES                 256u
+
+/* TIC descriptor formats (Word 0 bits [6:0]). */
+#define NV9X_TIC_FMT_A8R8G8B8                 0x01u
+#define NV9X_TIC_FMT_R5G6B5                   0x02u
+#define NV9X_TIC_FMT_Y8                       0x03u
+#define NV9X_TIC_FMT_DXT1                     0x10u
+#define NV9X_TIC_FMT_DXT2                     0x11u
+#define NV9X_TIC_FMT_DXT3                     0x12u
+#define NV9X_TIC_FMT_DXT4                     0x13u
+#define NV9X_TIC_FMT_DXT5                     0x14u
+#define NV9X_TIC_FMT_YUY2                     0x20u
+#define NV9X_TIC_FMT_UYVY                     0x21u
+
+/* TSC Word 0 & Word 1 bitfield layout (32-byte sampler descriptor). */
+#define NV9X_TSC0_ADDR_U_SHIFT                0u
+#define NV9X_TSC0_ADDR_V_SHIFT                3u
+#define NV9X_TSC0_ADDR_P_SHIFT                6u
+#define NV9X_TSC0_MAX_ANISO_SHIFT             20u
+#define NV9X_TSC0_MAX_ANISO_MASK              0x00700000u
+
+#define NV9X_TSC1_MAG_SHIFT                   0u
+#define NV9X_TSC1_MIN_SHIFT                   4u
+#define NV9X_TSC1_MIP_SHIFT                   6u
+#define NV9X_TSC1_LOD_BIAS_SHIFT              12u
+#define NV9X_TSC1_LOD_BIAS_MASK               0x01FFF000u /* 13-bit signed 5.8 */
+
+#define NV9X_TSC_FILTER_POINT                 1u
+#define NV9X_TSC_FILTER_LINEAR                2u
+#define NV9X_TSC_FILTER_ANISO                 3u
+#define NV9X_TSC_MIP_NONE                     1u
+#define NV9X_TSC_MIP_POINT                    2u
+#define NV9X_TSC_MIP_LINEAR                   3u
+
+#define NV9X_TSC_ADDR_WRAP                    0u
+#define NV9X_TSC_ADDR_MIRROR                  1u
+#define NV9X_TSC_ADDR_CLAMP                   2u
+#define NV9X_TSC_ADDR_BORDER                  3u
+
+/* Symbolic AMPERE_B (0xC797) / ADA_A (0xC997) 3D method offsets on NV9X_SUBC_3D. */
+#define NVC797_METH_CLEAR_BUFFERS             0x0674u
+#define NVC797_METH_CLEAR_COLOR_R             0x06C0u
+#define NVC797_METH_CLEAR_DEPTH               0x06D0u
+#define NVC797_METH_CLEAR_STENCIL             0x06D4u
+#define NVC797_METH_SET_CT_A                  0x0800u
+#define NVC797_METH_SET_VP_TRANSFORM          0x0A00u
+#define NVC797_METH_SET_VP_CLIP_HORIZ         0x0C00u
+#define NVC797_METH_SET_VP_CLIP_VERT          0x0C08u
+#define NVC797_METH_SET_VP_CLIP_MIN_Z         0x0C10u
+#define NVC797_METH_SET_CLIP_PLANE_ENABLE     0x0D00u
+#define NVC797_METH_SET_CLIP_PLANE_DATA       0x0D04u
+#define NVC797_METH_SET_ZT_A                  0x0FE0u
+#define NVC797_METH_SET_BLEND_ENABLE          0x133Cu
+#define NVC797_METH_SET_DEPTH_TEST_ENABLE     0x13C0u
+#define NVC797_METH_SET_DEPTH_WRITE_ENABLE    0x13C4u
+#define NVC797_METH_SET_DEPTH_FUNC            0x13C8u
+#define NVC797_METH_SET_ALPHA_TEST_ENABLE     0x1420u
+#define NVC797_METH_SET_ALPHA_FUNC            0x1424u
+#define NVC797_METH_SET_ALPHA_REF             0x1428u
+#define NVC797_METH_SET_TIC_POOL_A            0x155Cu
+#define NVC797_METH_SET_TSC_POOL_A            0x1574u
+#define NVC797_METH_SET_CULL_MODE             0x15B0u
+#define NVC797_METH_SET_FOG_ENABLE            0x15C0u
+#define NVC797_METH_SET_FOG_MODE              0x15C4u
+#define NVC797_METH_SET_FOG_COLOR             0x15C8u
+#define NVC797_METH_SET_PRIMITIVE_MODE        0x1600u
+#define NVC797_METH_DRAW_VERTEX_BEGIN         0x1604u
+#define NVC797_METH_DRAW_VERTEX_COUNT         0x1608u
+#define NVC797_METH_DRAW_INDEX_A              0x160Cu
+#define NVC797_METH_DRAW_BASE_VERTEX          0x161Cu
+#define NVC797_METH_DRAW_END                  0x1620u
+#define NVC797_METH_SET_XYZRHW_PASSTHROUGH    0x1640u
+#define NVC797_METH_SET_VERTEX_STREAM_A(s)    (0x1C00u + ((uint32_t)(s) * 0x10u))
+#define NVC797_METH_SET_VS_PROG_A             0x2000u
+#define NVC797_METH_SET_PS_PROG_A             0x2010u
+#define NVC797_METH_SET_CBUF_SELECTOR_A       0x2380u
+#define NVC797_METH_LOAD_CBUF_OFFSET          0x238Cu
+#define NVC797_METH_LOAD_CBUF_DATA            0x2390u
+#define NVC797_METH_BIND_TEX_STAGE(s)         (0x2400u + ((uint32_t)(s) * 0x08u))
+
+#define NVC797_PRIM_POINTS                    0u
+#define NVC797_PRIM_LINELIST                  1u
+#define NVC797_PRIM_LINESTRIP                 2u
+#define NVC797_PRIM_TRIANGLIST                3u
+#define NVC797_PRIM_TRIANGLESTRIP             4u
+#define NVC797_PRIM_TRIANGLEFAN               5u
+
+/* Direct3D 6-8.1 D3DDP2OP_* opcodes (exact ABI values from ddk/d3dhal.h). */
+#define NV9X_DDP2OP_POINTS                    1u
+#define NV9X_DDP2OP_INDEXEDLINELIST           2u
+#define NV9X_DDP2OP_INDEXEDTRIANGLELIST       3u
+#define NV9X_DDP2OP_RENDERSTATE               8u
+#define NV9X_DDP2OP_LINELIST                  15u
+#define NV9X_DDP2OP_LINESTRIP                 16u
+#define NV9X_DDP2OP_INDEXEDLINESTRIP          17u
+#define NV9X_DDP2OP_TRIANGLELIST              18u
+#define NV9X_DDP2OP_TRIANGLESTRIP             19u
+#define NV9X_DDP2OP_INDEXEDTRIANGLESTRIP      20u
+#define NV9X_DDP2OP_TRIANGLEFAN               21u
+#define NV9X_DDP2OP_INDEXEDTRIANGLEFAN        22u
+#define NV9X_DDP2OP_TRIANGLEFAN_IMM           23u
+#define NV9X_DDP2OP_LINELIST_IMM              24u
+#define NV9X_DDP2OP_TEXTURESTAGESTATE         25u
+#define NV9X_DDP2OP_INDEXEDTRIANGLELIST2      26u
+#define NV9X_DDP2OP_INDEXEDLINELIST2          27u
+#define NV9X_DDP2OP_VIEWPORTINFO              28u
+#define NV9X_DDP2OP_WINFO                     29u
+#define NV9X_DDP2OP_ZRANGE                    32u
+#define NV9X_DDP2OP_SETMATERIAL               33u
+#define NV9X_DDP2OP_SETLIGHT                  34u
+#define NV9X_DDP2OP_CREATELIGHT               35u
+#define NV9X_DDP2OP_SETTRANSFORM              36u
+#define NV9X_DDP2OP_TEXBLT                    38u
+#define NV9X_DDP2OP_STATESET                  39u
+#define NV9X_DDP2OP_SETPRIORITY               40u
+#define NV9X_DDP2OP_SETRENDERTARGET           41u
+#define NV9X_DDP2OP_CLEAR                     42u
+#define NV9X_DDP2OP_SETTEXLOD                 43u
+#define NV9X_DDP2OP_SETCLIPPLANE              44u
+#define NV9X_DDP2OP_CREATEVERTEXSHADER        45u
+#define NV9X_DDP2OP_DELETEVERTEXSHADER        46u
+#define NV9X_DDP2OP_SETVERTEXSHADER           47u
+#define NV9X_DDP2OP_SETVERTEXSHADERCONST      48u
+#define NV9X_DDP2OP_SETSTREAMSOURCE           49u
+#define NV9X_DDP2OP_SETSTREAMSOURCEUM         50u
+#define NV9X_DDP2OP_SETINDICES                51u
+#define NV9X_DDP2OP_DRAWPRIMITIVE             52u
+#define NV9X_DDP2OP_DRAWINDEXEDPRIMITIVE      53u
+#define NV9X_DDP2OP_CREATEPIXELSHADER         54u
+#define NV9X_DDP2OP_DELETEPIXELSHADER         55u
+#define NV9X_DDP2OP_SETPIXELSHADER            56u
+#define NV9X_DDP2OP_SETPIXELSHADERCONST       57u
+#define NV9X_DDP2OP_CLIPPEDTRIANGLEFAN        58u
+#define NV9X_DDP2OP_DRAWPRIMITIVE2            59u
+#define NV9X_DDP2OP_DRAWINDEXEDPRIMITIVE2     60u
+#define NV9X_DDP2OP_MULTIPLYTRANSFORM         65u
+
+/* Direct3D 3 Execute Buffer D3DOP_* opcodes (exact ABI values from d3dtypes.h). */
+#define NV9X_D3DOP_POINT                      1u
+#define NV9X_D3DOP_LINE                       2u
+#define NV9X_D3DOP_TRIANGLE                   3u
+#define NV9X_D3DOP_MATRIXLOAD                 4u
+#define NV9X_D3DOP_MATRIXMULTIPLY             5u
+#define NV9X_D3DOP_STATETRANSFORM             6u
+#define NV9X_D3DOP_STATELIGHT                 7u
+#define NV9X_D3DOP_STATERENDER                8u
+#define NV9X_D3DOP_PROCESSVERTICES            9u
+#define NV9X_D3DOP_TEXTURELOAD                10u
+#define NV9X_D3DOP_EXIT                       11u
+#define NV9X_D3DOP_BRANCHFORWARD              12u
+#define NV9X_D3DOP_SPAN                       13u
+#define NV9X_D3DOP_SETSTATUS                  14u
+
+/* D3DHAL_SETLIGHT_* & D3DHAL_STATESET* constants. */
+#define NV9X_D3DHAL_SETLIGHT_ENABLE           0u
+#define NV9X_D3DHAL_SETLIGHT_DISABLE          1u
+#define NV9X_D3DHAL_SETLIGHT_DATA             2u
+
+#define NV9X_D3DHAL_STATESETBEGIN             0u
+#define NV9X_D3DHAL_STATESETEND               1u
+#define NV9X_D3DHAL_STATESETDELETE            2u
+#define NV9X_D3DHAL_STATESETEXECUTE           3u
+#define NV9X_D3DHAL_STATESETCAPTURE           4u
+
+/* Direct3D D3DTS_* / D3DTRANSFORMSTATE_* identifiers. */
+#define NV9X_D3DTS_WORLD_DX7                  1u
+#define NV9X_D3DTS_VIEW                       2u
+#define NV9X_D3DTS_PROJECTION                 3u
+#define NV9X_D3DTS_TEXTURE0                   16u
+#define NV9X_D3DTS_TEXTURE7                   23u
+#define NV9X_D3DTS_WORLD                      256u
+#define NV9X_D3DTS_WORLD1                     257u
+#define NV9X_D3DTS_WORLD2                     258u
+#define NV9X_D3DTS_WORLD3                     259u
+
+/* Common Direct3D D3DRS_* render states. */
+#define NV9X_D3DRS_ZENABLE                    7u
+#define NV9X_D3DRS_ZWRITEENABLE               14u
+#define NV9X_D3DRS_ALPHATESTENABLE            15u
+#define NV9X_D3DRS_SRCBLEND                   19u
+#define NV9X_D3DRS_DESTBLEND                  20u
+#define NV9X_D3DRS_CULLMODE                   22u
+#define NV9X_D3DRS_ZFUNC                      23u
+#define NV9X_D3DRS_ALPHAREF                   24u
+#define NV9X_D3DRS_ALPHAFUNC                  25u
+#define NV9X_D3DRS_ALPHABLENDENABLE           27u
+#define NV9X_D3DRS_FOGENABLE                  28u
+#define NV9X_D3DRS_SPECULARENABLE             29u
+#define NV9X_D3DRS_FOGCOLOR                   34u
+#define NV9X_D3DRS_FOGTABLEMODE               35u
+#define NV9X_D3DRS_FOGSTART                   36u
+#define NV9X_D3DRS_FOGEND                     37u
+#define NV9X_D3DRS_FOGDENSITY                 38u
+#define NV9X_D3DRS_LIGHTING                   137u
+#define NV9X_D3DRS_AMBIENT                    139u
+#define NV9X_D3DRS_FOGVERTEXMODE              140u
+#define NV9X_D3DRS_LOCALVIEWER                142u
+#define NV9X_D3DRS_NORMALIZENORMALS           143u
+#define NV9X_D3DRS_VERTEXBLEND                151u
+#define NV9X_D3DRS_CLIPPLANEENABLE            152u
+#define NV9X_D3DRS_INDEXEDVERTEXBLENDENABLE   167u
+
+/* Common Direct3D D3DTSS_* texture stage states. */
+#define NV9X_D3DTSS_TEXTUREMAP                0u
+#define NV9X_D3DTSS_COLOROP                   1u
+#define NV9X_D3DTSS_COLORARG1                 2u
+#define NV9X_D3DTSS_COLORARG2                 3u
+#define NV9X_D3DTSS_ALPHAOP                   4u
+#define NV9X_D3DTSS_ALPHAARG1                 5u
+#define NV9X_D3DTSS_ALPHAARG2                 6u
+#define NV9X_D3DTSS_TEXCOORDINDEX             11u
+#define NV9X_D3DTSS_ADDRESSU                  13u
+#define NV9X_D3DTSS_ADDRESSV                  14u
+#define NV9X_D3DTSS_MAGFILTER                 16u
+#define NV9X_D3DTSS_MINFILTER                 17u
+#define NV9X_D3DTSS_MIPFILTER                 18u
+#define NV9X_D3DTSS_MIPMAPLODBIAS             19u
+#define NV9X_D3DTSS_MAXMIPLEVEL               20u
+#define NV9X_D3DTSS_MAXANISOTROPY             21u
+#define NV9X_D3DTSS_TEXTURETRANSFORMFLAGS     24u
+
+/* Direct3D D3DTEXF_* filter values. */
+#define NV9X_D3DTEXF_NONE                     0u
+#define NV9X_D3DTEXF_POINT                    1u
+#define NV9X_D3DTEXF_LINEAR                   2u
+#define NV9X_D3DTEXF_ANISOTROPIC              3u
+
+/* Direct3D D3DCLEAR_* flags. */
+#define NV9X_D3DCLEAR_TARGET                  0x00000001u
+#define NV9X_D3DCLEAR_ZBUFFER                 0x00000002u
+#define NV9X_D3DCLEAR_STENCIL                 0x00000004u
+
+/* Direct3D capability structure populated by nv9x_d3d_fill_caps. */
+typedef struct nv9x_d3d_caps {
+    uint32_t dwSize;
+    uint32_t dwDevCaps;
+    uint32_t dwPrimitiveMiscCaps;
+    uint32_t dwRasterCaps;
+    uint32_t dwZCmpCaps;
+    uint32_t dwSrcBlendCaps;
+    uint32_t dwDestBlendCaps;
+    uint32_t dwAlphaCmpCaps;
+    uint32_t dwShadeCaps;
+    uint32_t dwTextureCaps;
+    uint32_t dwTextureFilterCaps;
+    uint32_t dwTextureAddressCaps;
+    uint32_t dwFVFCaps;
+    uint32_t dwTextureOpCaps;
+    uint32_t dwVertexProcessingCaps;
+    uint32_t dwMaxTextureWidth;
+    uint32_t dwMaxTextureHeight;
+    uint32_t dwMaxAnisotropy;
+    uint32_t dwMaxTextureBlendStages;
+    uint32_t dwMaxSimultaneousTextures;
+    uint32_t dwMaxActiveLights;
+    uint32_t wMaxUserClipPlanes;
+    uint32_t wMaxVertexBlendMatrices;
+    uint32_t dwMaxVertexBlendMatrixIndex;
+    uint32_t dwMaxStreams;
+    uint32_t dwMaxStreamStride;
+    uint32_t dwVertexShaderVersion;
+    uint32_t dwPixelShaderVersion;
+    uint32_t dwMaxVertexShaderConst;
+    float    dvGuardBandLeft;
+    float    dvGuardBandTop;
+    float    dvGuardBandRight;
+    float    dvGuardBandBottom;
+    float    dvMaxPointSize;
+    uint32_t dwMaxPrimitiveCount;
+    uint32_t dwMaxVertexIndex;
+} nv9x_d3d_caps_t;
+
+/* 32-byte Texture Image Control (TIC) and Texture Sampler Control (TSC) pools. */
+typedef struct nv9x_tic_desc {
+    uint32_t word[8];
+} nv9x_tic_desc_t;
+
+typedef struct nv9x_tsc_desc {
+    uint32_t word[8];
+} nv9x_tsc_desc_t;
+
+typedef struct nv9x_tic_pool {
+    uint32_t        next_slot;
+    uint32_t        valid_count;
+    uint32_t        surface_id[NV9X_TIC_POOL_ENTRIES];
+    uint8_t         valid[NV9X_TIC_POOL_ENTRIES];
+    nv9x_tic_desc_t entries[NV9X_TIC_POOL_ENTRIES];
+} nv9x_tic_pool_t;
+
+typedef struct nv9x_tsc_pool {
+    uint32_t        next_slot;
+    uint32_t        valid_count;
+    uint8_t         valid[NV9X_TSC_POOL_ENTRIES];
+    nv9x_tsc_desc_t entries[NV9X_TSC_POOL_ENTRIES];
+} nv9x_tsc_pool_t;
+
+/* Packed ABI-compatible DP2 & DX3 command/payload structs (no <windows.h>). */
+#pragma pack(push, 1)
+
+typedef struct nv9x_dp2_cmd {
+    uint8_t  bCommand;
+    uint8_t  bReserved;
+    uint16_t wCount; /* wPrimitiveCount / wStateCount */
+} nv9x_dp2_cmd_t;
+
+typedef struct nv9x_dp2_start_vertex {
+    uint16_t wVStart;
+} nv9x_dp2_start_vertex_t;
+
+typedef struct nv9x_dp2_points {
+    uint16_t wCount;
+    uint16_t wVStart;
+} nv9x_dp2_points_t;
+
+typedef struct nv9x_dp2_idx_tri2 {
+    uint16_t wV1;
+    uint16_t wV2;
+    uint16_t wV3;
+} nv9x_dp2_idx_tri2_t;
+
+typedef struct nv9x_dp2_idx_line2 {
+    uint16_t wV1;
+    uint16_t wV2;
+} nv9x_dp2_idx_line2_t;
+
+typedef struct nv9x_dp2_renderstate {
+    uint32_t dwRenderState;
+    uint32_t dwState;
+} nv9x_dp2_renderstate_t;
+
+typedef struct nv9x_dp2_tss {
+    uint16_t wStage;
+    uint16_t wTSState;
+    uint32_t dwValue;
+} nv9x_dp2_tss_t;
+
+typedef struct nv9x_dp2_viewportinfo {
+    uint32_t dwX;
+    uint32_t dwY;
+    uint32_t dwWidth;
+    uint32_t dwHeight;
+} nv9x_dp2_viewportinfo_t;
+
+typedef struct nv9x_dp2_zrange {
+    float dvMinZ;
+    float dvMaxZ;
+} nv9x_dp2_zrange_t;
+
+typedef struct nv9x_dp2_winfo {
+    float dvWNear;
+    float dvWFar;
+} nv9x_dp2_winfo_t;
+
+typedef struct nv9x_d3d_colorvalue {
+    float r;
+    float g;
+    float b;
+    float a;
+} nv9x_d3d_colorvalue_t;
+
+typedef struct nv9x_d3d_vector {
+    float x;
+    float y;
+    float z;
+} nv9x_d3d_vector_t;
+
+typedef struct nv9x_d3d_matrix {
+    float m[4][4];
+} nv9x_d3d_matrix_t;
+
+typedef struct nv9x_dp2_settransform {
+    uint32_t          xfrmType;
+    nv9x_d3d_matrix_t matrix;
+} nv9x_dp2_settransform_t;
+
+typedef struct nv9x_dp2_setmaterial {
+    nv9x_d3d_colorvalue_t diffuse;
+    nv9x_d3d_colorvalue_t ambient;
+    nv9x_d3d_colorvalue_t specular;
+    nv9x_d3d_colorvalue_t emissive;
+    float                 power;
+} nv9x_dp2_setmaterial_t;
+
+typedef struct nv9x_dp2_createlight {
+    uint32_t dwIndex;
+} nv9x_dp2_createlight_t;
+
+typedef struct nv9x_dp2_setlight {
+    uint32_t dwIndex;
+    uint32_t dwDataType;
+} nv9x_dp2_setlight_t;
+
+typedef struct nv9x_d3d_light7 {
+    uint32_t              dltType;
+    nv9x_d3d_colorvalue_t dcvDiffuse;
+    nv9x_d3d_colorvalue_t dcvSpecular;
+    nv9x_d3d_colorvalue_t dcvAmbient;
+    nv9x_d3d_vector_t     dvPosition;
+    nv9x_d3d_vector_t     dvDirection;
+    float                 dvRange;
+    float                 dvFalloff;
+    float                 dvAttenuation0;
+    float                 dvAttenuation1;
+    float                 dvAttenuation2;
+    float                 dvTheta;
+    float                 dvPhi;
+} nv9x_d3d_light7_t;
+
+typedef struct nv9x_dp2_setclipplane {
+    uint32_t dwIndex;
+    float    plane[4];
+} nv9x_dp2_setclipplane_t;
+
+typedef struct nv9x_dp2_stateset {
+    uint32_t dwOperation;
+    uint32_t dwParam;
+    uint32_t sbType;
+} nv9x_dp2_stateset_t;
+
+typedef struct nv9x_dp2_setrendertarget {
+    uint32_t hRenderTarget;
+    uint32_t hZBuffer;
+} nv9x_dp2_setrendertarget_t;
+
+typedef struct nv9x_dp2_rect {
+    int32_t left;
+    int32_t top;
+    int32_t right;
+    int32_t bottom;
+} nv9x_dp2_rect_t;
+
+typedef struct nv9x_dp2_clear {
+    uint32_t dwFlags;
+    uint32_t dwFillColor;
+    float    dvFillDepth;
+    uint32_t dwFillStencil;
+} nv9x_dp2_clear_t;
+
+typedef struct nv9x_dp2_texblt {
+    uint32_t        dwDDDestSurface;
+    uint32_t        dwDDSrcSurface;
+    int32_t         dst_x;
+    int32_t         dst_y;
+    nv9x_dp2_rect_t rSrc;
+    uint32_t        dwFlags;
+} nv9x_dp2_texblt_t;
+
+typedef struct nv9x_dp2_create_vs {
+    uint32_t dwHandle;
+    uint32_t dwDeclSize;
+    uint32_t dwCodeSize;
+} nv9x_dp2_create_vs_t;
+
+typedef struct nv9x_dp2_vs_handle {
+    uint32_t dwHandle;
+} nv9x_dp2_vs_handle_t;
+
+typedef struct nv9x_dp2_set_shader_const {
+    uint32_t dwRegister;
+    uint32_t dwCount;
+} nv9x_dp2_set_shader_const_t;
+
+typedef struct nv9x_dp2_create_ps {
+    uint32_t dwHandle;
+    uint32_t dwCodeSize;
+} nv9x_dp2_create_ps_t;
+
+typedef struct nv9x_dp2_set_stream_source {
+    uint32_t dwStream;
+    uint32_t dwVBHandle;
+    uint32_t dwStride;
+} nv9x_dp2_set_stream_source_t;
+
+typedef struct nv9x_dp2_set_indices {
+    uint32_t dwVBHandle;
+    uint32_t dwStride;
+} nv9x_dp2_set_indices_t;
+
+typedef struct nv9x_dp2_draw_prim {
+    uint32_t primType;
+    uint32_t VStart;
+    uint32_t PrimitiveCount;
+} nv9x_dp2_draw_prim_t;
+
+typedef struct nv9x_dp2_draw_indexed_prim {
+    uint32_t primType;
+    uint32_t BaseVertexIndex;
+    uint32_t MinIndex;
+    uint32_t NumVertices;
+    uint32_t startIndex;
+    uint32_t PrimitiveCount;
+} nv9x_dp2_draw_indexed_prim_t;
+
+typedef struct nv9x_dp2_multiply_transform {
+    uint32_t          xfrmType;
+    nv9x_d3d_matrix_t matrix;
+} nv9x_dp2_multiply_transform_t;
+
+/* DX3 Execute buffer structs. */
+typedef struct nv9x_d3d_instruction {
+    uint8_t  bOpcode;
+    uint8_t  bSize;
+    uint16_t wCount;
+} nv9x_d3d_instruction_t;
+
+typedef struct nv9x_d3d_triangle {
+    uint16_t v1;
+    uint16_t v2;
+    uint16_t v3;
+    uint16_t wFlags;
+} nv9x_d3d_triangle_t;
+
+typedef struct nv9x_d3d_line {
+    uint16_t v1;
+    uint16_t v2;
+} nv9x_d3d_line_t;
+
+typedef struct nv9x_d3d_point {
+    uint16_t wCount;
+    uint16_t wFirst;
+} nv9x_d3d_point_t;
+
+typedef struct nv9x_d3d_state {
+    uint32_t dwStateType;
+    uint32_t dwArg;
+} nv9x_d3d_state_t;
+
+typedef struct nv9x_d3d_branch {
+    uint32_t dwMask;
+    uint32_t dwValue;
+    int32_t  bNegate;
+    uint32_t dwOffset;
+} nv9x_d3d_branch_t;
+
+typedef struct nv9x_d3d_process_vertices {
+    uint32_t dwFlags;
+    uint16_t wStart;
+    uint16_t wDest;
+    uint32_t dwCount;
+    uint32_t dwReserved;
+} nv9x_d3d_process_vertices_t;
+
+typedef struct nv9x_d3d_matrix_load {
+    uint32_t hDestMatrix;
+    uint32_t hSrcMatrix;
+} nv9x_d3d_matrix_load_t;
+
+typedef struct nv9x_d3d_matrix_multiply {
+    uint32_t hDestMatrix;
+    uint32_t hSrcMatrix1;
+    uint32_t hSrcMatrix2;
+} nv9x_d3d_matrix_multiply_t;
+
+typedef struct nv9x_d3d_texture_load {
+    uint32_t hDestTexture;
+    uint32_t hSrcTexture;
+} nv9x_d3d_texture_load_t;
+
+#pragma pack(pop)
+
+/* Opaque forward declaration for sm8x_ir.h shader cache. */
+struct nv9x_shader_cache;
+
+typedef struct nv9x_d3d_stream_binding {
+    uint32_t vb_handle;
+    uint32_t stride;
+} nv9x_d3d_stream_binding_t;
+
+typedef struct nv9x_d3d_shader_slot {
+    uint8_t   in_use;
+    uint8_t   is_vs;
+    uint8_t   sm_arch;
+    uint8_t   num_gprs;
+    uint8_t   kills_pixels;
+    uint8_t   uses_rel_addr;
+    uint8_t   pad[2];
+    uint32_t  handle;
+    uint32_t  insn_count;
+    uint32_t  size_bytes;
+    uint32_t  decl_size;
+    uint32_t  code_count;
+    uint32_t *code_tokens;
+    uint64_t  cache_hash;
+} nv9x_d3d_shader_slot_t;
+
+typedef struct nv9x_d3d_stateblock nv9x_d3d_stateblock_t;
+
+typedef struct nv9x_d3d_ctx {
+    uint32_t                  initialized;
+    uint32_t                  cls_3d;
+    uint8_t                   sm_arch;
+    uint8_t                   pad[3];
+    uint32_t                  flags;
+
+    nv9x_dd_surface_t        *render_target;
+    nv9x_dd_surface_t        *depth_buffer;
+
+    nv9x_dp2_viewportinfo_t   viewport;
+    nv9x_dp2_zrange_t         zrange;
+    nv9x_dp2_winfo_t          winfo;
+
+    nv9x_d3d_matrix_t         world[NV9X_D3D_MAX_BLEND_MATRICES];
+    nv9x_d3d_matrix_t         view;
+    nv9x_d3d_matrix_t         projection;
+    nv9x_d3d_matrix_t         tex_xfrm[NV9X_D3D_MAX_TSS_STAGES];
+    nv9x_d3d_matrix_t         dx3_matrices[NV9X_D3D_MAX_DX3_MATRICES];
+
+    nv9x_dp2_setmaterial_t    material;
+    nv9x_d3d_light7_t         lights[NV9X_D3D_MAX_ACTIVE_LIGHTS];
+    uint8_t                   light_created[NV9X_D3D_MAX_ACTIVE_LIGHTS];
+    uint8_t                   light_enabled[NV9X_D3D_MAX_ACTIVE_LIGHTS];
+    float                     clip_planes[NV9X_D3D_MAX_CLIP_PLANES][4];
+
+    uint32_t                  render_states[NV9X_D3D_MAX_RS_INDEX];
+    uint32_t                  tss_states[NV9X_D3D_MAX_TSS_STAGES][NV9X_D3D_MAX_TSS_INDEX];
+
+    nv9x_d3d_stream_binding_t streams[NV9X_D3D_MAX_STREAMS];
+    uint32_t                  index_buf_handle;
+    uint32_t                  index_stride;
+
+    uint32_t                  active_vs_handle;
+    uint32_t                  active_ps_handle;
+    uint8_t                   vs_is_programmable;
+    uint8_t                   ps_is_programmable;
+    uint8_t                   recording_active;
+    uint8_t                   pad2;
+    uint32_t                  recording_handle;
+
+    float                     vs_consts[NV9X_D3D_MAX_VS_CONSTS][4];
+    float                     ps_consts[NV9X_D3D_MAX_PS_CONSTS][4];
+
+    nv9x_d3d_shader_slot_t    shaders[NV9X_D3D_MAX_SHADERS];
+    nv9x_d3d_stateblock_t    *stateblocks[NV9X_D3D_MAX_STATEBLOCKS];
+
+    struct nv9x_shader_cache *shader_cache;
+    nv9x_tic_pool_t          *tic_pool;
+    nv9x_tsc_pool_t          *tsc_pool;
+    uint32_t                  last_bound_tic[NV9X_D3D_MAX_TSS_STAGES];
+    uint32_t                  last_bound_tsc[NV9X_D3D_MAX_TSS_STAGES];
+
+    uint32_t                  active_vs_num_gprs;
+    uint32_t                  active_vs_insns;
+    uint32_t                  active_ps_num_gprs;
+    uint32_t                  active_ps_insns;
+    uint32_t                  shader_compiles;
+    uint32_t                  shader_cache_hits;
+
+    uint32_t                  draw_count;
+    uint32_t                  clear_count;
+    uint32_t                  xyzrhw_draw_count;
+    uint32_t                  dx3_execute_count;
+    uint32_t                  active_tss_passes;
+
+    uint64_t                  last_fence;
+    uint32_t                  last_pb_dwords;
+    uint32_t                 *last_pb;
+} nv9x_d3d_ctx_t;
+
+/* Direct3D 3-8.1 HAL public API (Task 12). */
+void     nv9x_d3d_fill_caps(const nv9x_dd_ctx_t *ctx, nv9x_d3d_caps_t *out);
+uint32_t nv9x_d3d_context_create(nv9x_dd_ctx_t *ctx,
+                                 nv9x_dd_surface_t *rt,
+                                 nv9x_dd_surface_t *zb,
+                                 uint32_t flags,
+                                 nv9x_d3d_ctx_t **out_ctx);
+uint32_t nv9x_d3d_context_destroy(nv9x_dd_ctx_t *ctx, nv9x_d3d_ctx_t *d3d);
+uint32_t nv9x_d3d_validate_tss(nv9x_dd_ctx_t *ctx, nv9x_d3d_ctx_t *d3d,
+                               uint32_t *out_num_passes);
+uint32_t nv9x_d3d_execute_dx3(nv9x_dd_ctx_t *ctx, nv9x_d3d_ctx_t *d3d,
+                              const void *exec_buf, uint32_t exec_bytes,
+                              const void *vert_buf, uint32_t vert_bytes);
+uint32_t nv9x_d3d_draw_primitives2(nv9x_dd_ctx_t *ctx, nv9x_d3d_ctx_t *d3d,
+                                   const void *cmd_buf, uint32_t cmd_bytes,
+                                   const void *vert_buf, uint32_t vert_bytes,
+                                   uint32_t vertex_stride, uint32_t flags);
+uint32_t nv9x_d3d_wait_surface_fence(nv9x_dd_ctx_t *ctx,
+                                     nv9x_dd_surface_t *surf,
+                                     uint32_t timeout_ms,
+                                     uint32_t donotwait);
+
 #ifdef __cplusplus
 }
 #endif

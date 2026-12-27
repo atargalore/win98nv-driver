@@ -168,8 +168,23 @@ $(DIST_DIR)/VBEAF.DRV: $(VBEAF_OBJS) | dist-dir
 m2: m1 $(DIST_DIR)/VBEAF.DRV
 	@echo "[m2] Built VBEAF.DRV under $(DIST_DIR)."
 
-m3: m1
-	@echo "[m3] Milestone 3 target placeholder (NVDD32.DLL added in Task 12)."
+DD32_SRCS := \
+	src/common/nv9x_config.c \
+	src/dd32/ddraw_hal.c \
+	src/dd32/d3d_vb_ring.c \
+	src/dd32/d3d_hal_dp2.c \
+	src/dd32/sm8x_frontend.c \
+	src/dd32/sm8x_encode.c
+
+DD32_CFLAGS := -std=c11 -O2 -Wall -Wextra -Werror -Iinclude -Isrc/dd32
+DD32_LDFLAGS := -shared -static-libgcc -Wl,--image-base,0xB0000000,--enable-stdcall-fixup,--kill-at
+
+$(DIST_DIR)/NVDD32.DLL: $(DD32_SRCS) src/dd32/nvdd32.def host | dist-dir
+	$(MINGW_CC) $(DD32_CFLAGS) $(DD32_SRCS) src/dd32/nvdd32.def -o $@ $(DD32_LDFLAGS)
+	$(BUILD_DIR)/tools/makeshared $@
+
+m3: host m1 $(DIST_DIR)/NVDD32.DLL
+	@echo "[m3] Built NVDD32.DLL under $(DIST_DIR) (ImageBase 0xB0000000, shared sections)."
 
 glide: m3
 	@echo "[glide] Glide target placeholder (GLIDE2X/3X added in Task 13)."

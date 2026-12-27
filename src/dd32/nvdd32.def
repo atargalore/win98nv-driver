@@ -1,0 +1,4 @@
+LIBRARY NVDD32
+EXPORTS
+    HAL_Init
+    GetDriverInfo
