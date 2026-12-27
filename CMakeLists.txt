@@ -78,6 +78,15 @@ target_include_directories(nv9x_dd32_hal PUBLIC
 )
 target_link_libraries(nv9x_dd32_hal PUBLIC nv9x_common)
 
+# Dual-TMU Voodoo2 Glide 2.x/3.0 shared core encoder (host-testable).
+add_library(nv9x_glide_core STATIC
+    src/glide/glide_core.c
+)
+target_include_directories(nv9x_glide_core PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/glide
+)
+target_link_libraries(nv9x_glide_core PUBLIC nv9x_dd32_hal nv9x_common)
+
 # Later milestones add Win32 PE targets under CMAKE_CROSSCOMPILING.
 
 if(NV9X_BUILD_TESTS AND NOT CMAKE_CROSSCOMPILING)
@@ -184,4 +193,15 @@ if(NV9X_BUILD_TESTS AND NOT CMAKE_CROSSCOMPILING)
     )
     target_link_libraries(test_m3_d3d_tnl_dp2 PRIVATE nv9x_dd32_hal nv9x_vxd_core nv9x_mock_hw)
     add_test(NAME test_m3_d3d_tnl_dp2 COMMAND test_m3_d3d_tnl_dp2)
+
+    add_executable(test_m4_glide
+        tests/test_m4_glide.c
+    )
+    target_compile_definitions(test_m4_glide PRIVATE
+        NV9X_GLIDE2X_DLL="${CMAKE_CURRENT_SOURCE_DIR}/dist/nv9x/GLIDE2X.DLL"
+        NV9X_GLIDE3X_DLL="${CMAKE_CURRENT_SOURCE_DIR}/dist/nv9x/GLIDE3X.DLL"
+        NV9X_GLIDE2X_OVL="${CMAKE_CURRENT_SOURCE_DIR}/dist/nv9x/GLIDE2X.OVL"
+    )
+    target_link_libraries(test_m4_glide PRIVATE nv9x_glide_core nv9x_dd32_hal nv9x_common)
+    add_test(NAME test_m4_glide COMMAND test_m4_glide)
 endif()

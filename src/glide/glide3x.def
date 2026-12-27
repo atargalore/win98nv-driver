@@ -1,0 +1,26 @@
+LIBRARY GLIDE3X
+EXPORTS
+    grGlideInit
+    grGlideShutdown
+    grSstSelect
+    grSstWinOpen
+    grSstWinClose
+    grBufferClear
+    grBufferSwap
+    grColorCombine
+    grAlphaCombine
+    grTexCombine
+    grTexDownloadMipMap
+    grTexDownloadTable
+    grTexSource
+    grFogMode
+    grFogColorValue
+    grFogTable
+    grGammaCorrectionValue
+    grLfbLock
+    grLfbUnlock
+    grVertexLayout
+    grDrawVertexArray
+    grDrawVertexArrayContiguous
+    grGet
+    grGetString

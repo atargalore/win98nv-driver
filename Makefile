@@ -186,8 +186,81 @@ $(DIST_DIR)/NVDD32.DLL: $(DD32_SRCS) src/dd32/nvdd32.def host | dist-dir
 m3: host m1 $(DIST_DIR)/NVDD32.DLL
 	@echo "[m3] Built NVDD32.DLL under $(DIST_DIR) (ImageBase 0xB0000000, shared sections)."
 
-glide: m3
-	@echo "[glide] Glide target placeholder (GLIDE2X/3X added in Task 13)."
+GLIDE_SHARED_SRCS := \
+	src/common/nv9x_config.c \
+	src/dd32/sm8x_frontend.c \
+	src/dd32/sm8x_encode.c \
+	src/glide/glide_core.c
+
+GLIDE_CFLAGS := -std=c11 -O2 -Wall -Wextra -Werror -Iinclude -Isrc/dd32 -Isrc/glide
+GLIDE_LDFLAGS := -shared -static-libgcc -Wl,--enable-stdcall-fixup,--kill-at
+
+$(DIST_DIR)/GLIDE2X.DLL: $(GLIDE_SHARED_SRCS) src/glide/glide2x_win32.c src/glide/glide2x.def | dist-dir
+	$(MINGW_CC) $(GLIDE_CFLAGS) $(GLIDE_SHARED_SRCS) src/glide/glide2x_win32.c src/glide/glide2x.def -o $@ $(GLIDE_LDFLAGS)
+
+$(DIST_DIR)/GLIDE3X.DLL: $(GLIDE_SHARED_SRCS) src/glide/glide3x_win32.c src/glide/glide3x.def | dist-dir
+	$(MINGW_CC) $(GLIDE_CFLAGS) $(GLIDE_SHARED_SRCS) src/glide/glide3x_win32.c src/glide/glide3x.def -o $@ $(GLIDE_LDFLAGS)
+
+GLIDE_OVL_CFLAGS := -3s -s -zl -wx -fpc -i=$(WATCOM)/h -i=include -i=src/dd32 -i=src/glide
+GLIDE_OVL_OBJS := \
+	$(OW_OBJ_DIR)/glide_nv9x_config.obj \
+	$(OW_OBJ_DIR)/glide_sm8x_frontend.obj \
+	$(OW_OBJ_DIR)/glide_sm8x_encode.obj \
+	$(OW_OBJ_DIR)/glide_core.obj \
+	$(OW_OBJ_DIR)/glide2x_dos.obj
+
+$(OW_OBJ_DIR)/glide_nv9x_config.obj: src/common/nv9x_config.c include/nv9x_config.h include/nv9x_pci_ids.h | $(OW_OBJ_DIR)
+	$(WCC386) $(GLIDE_OVL_CFLAGS) -fo=$@ $<
+
+$(OW_OBJ_DIR)/glide_sm8x_frontend.obj: src/dd32/sm8x_frontend.c src/dd32/sm8x_ir.h | $(OW_OBJ_DIR)
+	$(WCC386) $(GLIDE_OVL_CFLAGS) -fo=$@ $<
+
+$(OW_OBJ_DIR)/glide_sm8x_encode.obj: src/dd32/sm8x_encode.c src/dd32/sm8x_ir.h | $(OW_OBJ_DIR)
+	$(WCC386) $(GLIDE_OVL_CFLAGS) -fo=$@ $<
+
+$(OW_OBJ_DIR)/glide_core.obj: src/glide/glide_core.c src/glide/glide_core.h src/dd32/sm8x_ir.h | $(OW_OBJ_DIR)
+	$(WCC386) $(GLIDE_OVL_CFLAGS) -fo=$@ $<
+
+$(OW_OBJ_DIR)/glide2x_dos.obj: src/glide/glide2x_dos.c src/glide/glide_core.h | $(OW_OBJ_DIR)
+	$(WCC386) $(GLIDE_OVL_CFLAGS) -fo=$@ $<
+
+$(DIST_DIR)/GLIDE2X.OVL: $(GLIDE_OVL_OBJS) | dist-dir
+	@printf '%s\n' \
+		'format os2 le dll' \
+		'name $@' \
+		'option nodefaultlibs' \
+		'option map=$(OW_OBJ_DIR)/glide2x_ovl.map' \
+		'file $(WATCOM)/lib386/dos/dllstrts.obj' \
+		'library $(WATCOM)/lib386/dos/clib3s.lib' \
+		'export grGlideInit=_grGlideInit' \
+		'export grGlideShutdown=_grGlideShutdown' \
+		'export grSstQueryHardware=_grSstQueryHardware' \
+		'export grSstSelect=_grSstSelect' \
+		'export grSstWinOpen=_grSstWinOpen' \
+		'export grSstWinClose=_grSstWinClose' \
+		'export grBufferClear=_grBufferClear' \
+		'export grBufferSwap=_grBufferSwap' \
+		'export grDrawTriangle=_grDrawTriangle' \
+		'export grColorCombine=_grColorCombine' \
+		'export grAlphaCombine=_grAlphaCombine' \
+		'export grTexCombine=_grTexCombine' \
+		'export grTexDownloadMipMap=_grTexDownloadMipMap' \
+		'export grTexDownloadTable=_grTexDownloadTable' \
+		'export grTexSource=_grTexSource' \
+		'export grFogMode=_grFogMode' \
+		'export grFogColorValue=_grFogColorValue' \
+		'export grFogTable=_grFogTable' \
+		'export grChromakeyMode=_grChromakeyMode' \
+		'export grChromakeyValue=_grChromakeyValue' \
+		'export grGammaCorrectionValue=_grGammaCorrectionValue' \
+		'export grLfbLock=_grLfbLock' \
+		'export grLfbUnlock=_grLfbUnlock' \
+		> $(OW_OBJ_DIR)/glide2x_ovl.lnk
+	@for obj in $(GLIDE_OVL_OBJS); do echo "file $$obj" >> $(OW_OBJ_DIR)/glide2x_ovl.lnk; done
+	$(WLINK) @$(OW_OBJ_DIR)/glide2x_ovl.lnk
+
+glide: m3 $(DIST_DIR)/GLIDE2X.DLL $(DIST_DIR)/GLIDE3X.DLL $(DIST_DIR)/GLIDE2X.OVL
+	@echo "[glide] Built GLIDE2X.DLL, GLIDE3X.DLL, and GLIDE2X.OVL under $(DIST_DIR)."
 
 pvr: m3
 	@echo "[pvr] PowerVR target placeholder (SGL.DLL added in Task 14)."
