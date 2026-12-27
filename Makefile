@@ -262,8 +262,39 @@ $(DIST_DIR)/GLIDE2X.OVL: $(GLIDE_OVL_OBJS) | dist-dir
 glide: m3 $(DIST_DIR)/GLIDE2X.DLL $(DIST_DIR)/GLIDE3X.DLL $(DIST_DIR)/GLIDE2X.OVL
 	@echo "[glide] Built GLIDE2X.DLL, GLIDE3X.DLL, and GLIDE2X.OVL under $(DIST_DIR)."
 
-pvr: m3
-	@echo "[pvr] PowerVR target placeholder (SGL.DLL added in Task 14)."
+PVR_SRCS := \
+	src/common/nv9x_config.c \
+	src/dd32/sm8x_frontend.c \
+	src/dd32/sm8x_encode.c \
+	src/pvr/sgl_ini.c \
+	src/pvr/sgl_nv9x_backend.c \
+	src/pvr/sgl_frontend.c
+
+PVR_CFLAGS := -std=c11 -O2 -Wall -Wextra -Werror -Iinclude -Isrc/dd32 -Isrc/pvr
+PVR_LDFLAGS := -shared -static-libgcc
+
+$(DIST_DIR)/SGL.DLL: $(PVR_SRCS) src/pvr/pvr_internal.h src/pvr/sgl_exports.def | dist-dir
+	$(MINGW_CC) $(PVR_CFLAGS) $(PVR_SRCS) src/pvr/sgl_exports.def -o $@ $(PVR_LDFLAGS)
+
+$(DIST_DIR)/SGLHW.INI: src/common/nv9x_config.c include/nv9x_config.h include/nv9x_pci_ids.h | dist-dir
+	@mkdir -p $(BUILD_DIR)
+	@printf '%s\n' \
+		'#include <stdio.h>' \
+		'#include "nv9x_config.h"' \
+		'int main(void) {' \
+		'    nv9x_config_t cfg;' \
+		'    char buf[256];' \
+		'    size_t n;' \
+		'    nv9x_config_init_defaults(&cfg);' \
+		'    n = nv9x_config_format_sglhw_ini(&cfg, buf, sizeof(buf));' \
+		'    if (n >= sizeof(buf) || fwrite(buf, 1, n, stdout) != n) return 1;' \
+		'    return 0;' \
+		'}' \
+		| cc -std=c11 -O2 -Wall -Wextra -Werror -Iinclude -x c - src/common/nv9x_config.c -o $(BUILD_DIR)/gen_sglhw_ini
+	$(BUILD_DIR)/gen_sglhw_ini > $@
+
+pvr: m3 $(DIST_DIR)/SGL.DLL $(DIST_DIR)/SGLHW.INI
+	@echo "[pvr] Built SGL.DLL (142 alphabetical exports) and SGLHW.INI under $(DIST_DIR)."
 
 gl: m1
 	@echo "[gl] OpenGL target placeholder (NVGL9X.DLL added in Task 15)."

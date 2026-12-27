@@ -87,6 +87,17 @@ target_include_directories(nv9x_glide_core PUBLIC
 )
 target_link_libraries(nv9x_glide_core PUBLIC nv9x_dd32_hal nv9x_common)
 
+# PowerVR Series 1 (PCX1/PCX2) SGL core (host-testable).
+add_library(nv9x_pvr_core STATIC
+    src/pvr/sgl_ini.c
+    src/pvr/sgl_frontend.c
+    src/pvr/sgl_nv9x_backend.c
+)
+target_include_directories(nv9x_pvr_core PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/pvr
+)
+target_link_libraries(nv9x_pvr_core PUBLIC nv9x_dd32_hal nv9x_common)
+
 # Later milestones add Win32 PE targets under CMAKE_CROSSCOMPILING.
 
 if(NV9X_BUILD_TESTS AND NOT CMAKE_CROSSCOMPILING)
@@ -204,4 +215,14 @@ if(NV9X_BUILD_TESTS AND NOT CMAKE_CROSSCOMPILING)
     )
     target_link_libraries(test_m4_glide PRIVATE nv9x_glide_core nv9x_dd32_hal nv9x_common)
     add_test(NAME test_m4_glide COMMAND test_m4_glide)
+
+    add_executable(test_m4_powervr_sgl
+        tests/test_m4_powervr_sgl.c
+    )
+    target_compile_definitions(test_m4_powervr_sgl PRIVATE
+        NV9X_SGL_DLL="${CMAKE_CURRENT_SOURCE_DIR}/dist/nv9x/SGL.DLL"
+        NV9X_SGLHW_INI="${CMAKE_CURRENT_SOURCE_DIR}/dist/nv9x/SGLHW.INI"
+    )
+    target_link_libraries(test_m4_powervr_sgl PRIVATE nv9x_pvr_core nv9x_dd32_hal nv9x_common)
+    add_test(NAME test_m4_powervr_sgl COMMAND test_m4_powervr_sgl)
 endif()
