@@ -57,7 +57,24 @@ target_compile_options(nv9x_vxd_core PRIVATE
     -Werror=frame-larger-than=512
 )
 
-# Later milestones add host tools under tools/ and Win32 PE targets under CMAKE_CROSSCOMPILING.
+# Host tools under tools/
+add_executable(makeshared
+    tools/makeshared.c
+)
+set_target_properties(makeshared PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/tools"
+)
+
+# DirectDraw 1-7 HAL library (host-testable, zero WineD3D dependencies).
+add_library(nv9x_dd32_hal STATIC
+    src/dd32/ddraw_hal.c
+)
+target_include_directories(nv9x_dd32_hal PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/dd32
+)
+target_link_libraries(nv9x_dd32_hal PUBLIC nv9x_common)
+
+# Later milestones add Win32 PE targets under CMAKE_CROSSCOMPILING.
 
 if(NV9X_BUILD_TESTS AND NOT CMAKE_CROSSCOMPILING)
     enable_testing()
@@ -132,4 +149,14 @@ if(NV9X_BUILD_TESTS AND NOT CMAKE_CROSSCOMPILING)
     )
     target_link_libraries(test_m2_vbeaf PRIVATE nv9x_vxd_core nv9x_mock_hw)
     add_test(NAME test_m2_vbeaf COMMAND test_m2_vbeaf)
+
+    add_executable(test_m3_makeshared_and_ddraw
+        tests/test_m3_makeshared_and_ddraw.c
+    )
+    target_compile_definitions(test_m3_makeshared_and_ddraw PRIVATE
+        NV9X_MAKESHARE_EXE="$<TARGET_FILE:makeshared>"
+    )
+    add_dependencies(test_m3_makeshared_and_ddraw makeshared)
+    target_link_libraries(test_m3_makeshared_and_ddraw PRIVATE nv9x_dd32_hal nv9x_vxd_core nv9x_mock_hw)
+    add_test(NAME test_m3_makeshared_and_ddraw COMMAND test_m3_makeshared_and_ddraw)
 endif()
