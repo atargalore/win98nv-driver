@@ -878,7 +878,18 @@ static void test_pm_stubs_drive_trapped_ports_32bit_start(void)
     assert(dos->vbe_bank_idx == 0x0109u);
     assert(dos->vbe.bank_byte_off == 0x0109u * 65536u);
 
-    /* Read back latched bank bytes via trapped 0x01CE/0x01CF ports. */
+    /* Read back committed bank bytes via trapped 0x01CE/0x01CF ports. */
+    nv9x_minivdd_io_out(&dev, NV9X_VBE_IO_PORT_INDEX, NV9X_VBE_IO_INDEX_BANK_LO);
+    assert(nv9x_minivdd_io_in(&dev, NV9X_VBE_IO_PORT_DATA) == 0x09u);
+    nv9x_minivdd_io_out(&dev, NV9X_VBE_IO_PORT_INDEX, NV9X_VBE_IO_INDEX_BANK_HI);
+    assert(nv9x_minivdd_io_in(&dev, NV9X_VBE_IO_PORT_DATA) == 0x01u);
+
+    /* Rejected out-of-range bank write must not change committed BANK_LO/HI readback. */
+    nv9x_minivdd_io_out(&dev, NV9X_VBE_IO_PORT_INDEX, NV9X_VBE_IO_INDEX_BANK_LO);
+    nv9x_minivdd_io_out(&dev, NV9X_VBE_IO_PORT_DATA, 0x55u);
+    nv9x_minivdd_io_out(&dev, NV9X_VBE_IO_PORT_INDEX, NV9X_VBE_IO_INDEX_BANK_HI);
+    nv9x_minivdd_io_out(&dev, NV9X_VBE_IO_PORT_DATA, 0xFFu);
+    assert(dos->vbe.bank_idx == 0x0109u);
     nv9x_minivdd_io_out(&dev, NV9X_VBE_IO_PORT_INDEX, NV9X_VBE_IO_INDEX_BANK_LO);
     assert(nv9x_minivdd_io_in(&dev, NV9X_VBE_IO_PORT_DATA) == 0x09u);
     nv9x_minivdd_io_out(&dev, NV9X_VBE_IO_PORT_INDEX, NV9X_VBE_IO_INDEX_BANK_HI);
@@ -983,6 +994,8 @@ static void test_present_error_rolls_back_4f02_and_4f07(void)
     uint32_t pre_vsync_flips;
     uint32_t pre_start_off;
     uint32_t pre_sched;
+    uint32_t pre_slot;
+    uint32_t i;
     nv9x_x86_regs_t r;
 
     assert(nv9x_minivdd_focus_switch(&dev, 8u, 1) == 0);
@@ -990,25 +1003,33 @@ static void test_present_error_rolls_back_4f02_and_4f07(void)
     r.eax = 0x4F02u;
     r.ebx = 0x4140u; /* 640x480x32 LFB */
     assert(nv9x_vbe_dispatch(&dev, &r) == 0);
-    dos->planes[0][0x10u] = 0x77u;
 
+    /* Plant sentinel byte in plane 0 page 0 (Chain-4: 0x40 -> p=0, off=0x10) and sync via 4F07h. */
+    nv9x_minivdd_vga_write8(&dev, 0xA0000u + 0x40u, 0x77u);
     memset(&r, 0, sizeof(r));
     r.eax = 0x4F07u;
     r.ebx = 0x0000u;
     r.ecx = 16u;
     r.edx = 10u;
     assert(nv9x_vbe_dispatch(&dev, &r) == 0);
+    assert(hw->bar1_dos_shadow[0x10u] == 0x77u);
+
+    /* Mark plane 2 page 3 dirty with a distinct sentinel and dirty mask. */
+    dos->dirty_plane_mask = 0x04u;
+    dos->dirty_page_mask[2] = 0x0008u;
+    dos->dirty_any = 1u;
+    dos->planes[2][0x3010u] = 0x99u;
 
     pre_flips = dos->page_flip_count;
     pre_vsync_flips = dos->vbe.vsync_flip_count;
     pre_start_off = dos->vbe.display_start_byte_off;
     pre_sched = dos->vbe.scheduled_start_byte_off;
 
-    /* Force out-of-range BAR1_DOS offset so vbe_present_if_fullscreen fails. */
+    /* (a) Force out-of-range BAR1_DOS offset so present fails with -ERANGE. */
     saved_bar1_off = dos->dos_bar1_off;
     dos->dos_bar1_off = NV9X_BAR1_SIZE;
 
-    /* 4F02h fails closed without mutating mode or clearing planes. */
+    /* 4F02h with no_clear == 0 fails closed without mutating mode, planes, or dirty bits. */
     memset(&r, 0, sizeof(r));
     r.eax = 0x4F02u;
     r.ebx = 0x4101u;
@@ -1021,9 +1042,11 @@ static void test_present_error_rolls_back_4f02_and_4f07(void)
     assert(dos->vbe.display_start_y == 10u);
     assert(dos->cur_fmt == NV9X_DOS_FMT_XRGB8888);
     assert(dos->planes[0][0x10u] == 0x77u);
-
-    /* Mark plane 0 page 0 dirty so 4F07h hits BAR1 sync -ERANGE failure. */
-    nv9x_minivdd_vga_write8(&dev, 0xA0000u + 0x10u, 0x77u);
+    assert(dos->planes[2][0x3010u] == 0x99u);
+    assert(dos->dirty_any == 1u);
+    assert(dos->dirty_plane_mask == 0x04u);
+    assert(dos->dirty_page_mask[2] == 0x0008u);
+    assert(hw->bar1_dos_shadow[0x10u] == 0x77u);
 
     /* 4F07h BL=00h, 80h, 02h, 82h all fail without mutating start or counters. */
     memset(&r, 0, sizeof(r));
@@ -1066,13 +1089,13 @@ static void test_present_error_rolls_back_4f02_and_4f07(void)
 
     dos->dos_bar1_off = saved_bar1_off;
 
-    /* Also verify 4F02h rolls back VBE/DOS state when present fails post-snapshot. */
+    /* (b) 4F02h BX=0x4101 (no_clear == 0) with chan_handle == 0u (-ENODEV). */
     {
         uint32_t saved_chan = dos->chan_handle;
         dos->chan_handle = 0u;
         memset(&r, 0, sizeof(r));
         r.eax = 0x4F02u;
-        r.ebx = 0xC101u; /* LFB | NO_CLEAR */
+        r.ebx = 0x4101u;
         assert(nv9x_vbe_dispatch(&dev, &r) != 0);
         assert((r.eax & 0xFFFFu) == 0x014Fu);
         assert(dos->vbe.current_mode == 0x0140u);
@@ -1083,7 +1106,48 @@ static void test_present_error_rolls_back_4f02_and_4f07(void)
         assert(dos->vbe.display_start_byte_off == pre_start_off);
         assert(dos->cur_fmt == NV9X_DOS_FMT_XRGB8888);
         assert(dos->display_start_byte_off == pre_start_off);
+        assert(dos->planes[0][0x10u] == 0x77u);
+        assert(dos->planes[2][0x3010u] == 0x99u);
+        assert(dos->dirty_any == 1u);
+        assert(dos->dirty_plane_mask == 0x04u);
+        assert(dos->dirty_page_mask[2] == 0x0008u);
+        assert(hw->bar1_dos_shadow[0x10u] == 0x77u);
         dos->chan_handle = saved_chan;
+    }
+
+    /* (c) 4F02h BX=0x4101 (no_clear == 0) with forced nv9x_chan_submit failure. */
+    pre_slot = (dos->chan_handle & 0x00FFu) - 1u;
+    dev.gsp->channels[pre_slot].in_use = 0u;
+    memset(&r, 0, sizeof(r));
+    r.eax = 0x4F02u;
+    r.ebx = 0x4101u;
+    assert(nv9x_vbe_dispatch(&dev, &r) != 0);
+    assert((r.eax & 0xFFFFu) == 0x014Fu);
+    assert(dos->vbe.current_mode == 0x0140u);
+    assert(dos->vbe.cur_bpp == 32u);
+    assert(dos->vbe.bytes_per_scanline == 2560u);
+    assert(dos->cur_fmt == NV9X_DOS_FMT_XRGB8888);
+    assert(dos->planes[0][0x10u] == 0x77u);
+    assert(dos->planes[2][0x3010u] == 0x99u);
+    assert(dos->dirty_any == 1u);
+    assert(dos->dirty_plane_mask == 0x04u);
+    assert(dos->dirty_page_mask[2] == 0x0008u);
+    assert(hw->bar1_dos_shadow[0x10u] == 0x77u);
+    dev.gsp->channels[pre_slot].in_use = 1u;
+
+    /* (d) Once healthy, 4F02h BX=0x4101 succeeds and zeroes BOTH planes and BAR1_DOS. */
+    memset(&r, 0, sizeof(r));
+    r.eax = 0x4F02u;
+    r.ebx = 0x4101u;
+    assert(nv9x_vbe_dispatch(&dev, &r) == 0);
+    assert((r.eax & 0xFFFFu) == 0x004Fu);
+    assert(dos->vbe.current_mode == 0x0101u);
+    assert(dos->planes[0][0x10u] == 0u);
+    assert(dos->planes[2][0x3010u] == 0u);
+    assert(dos->dirty_any == 0u);
+    assert(dos->dirty_plane_mask == 0u);
+    for (i = 0u; i < (uint32_t)sizeof(hw->bar1_dos_shadow); ++i) {
+        assert(hw->bar1_dos_shadow[i] == 0u);
     }
 
     assert(hw->real_vbios_calls == 0u);

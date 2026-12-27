@@ -1288,6 +1288,10 @@ int               nv9x_dos3d_present_frame(nv9x_device_t *dev,
                                            uint32_t src_w, uint32_t src_h,
                                            uint32_t fmt,
                                            uint32_t dst_w, uint32_t dst_h);
+int               nv9x_dos3d_present_cleared(nv9x_device_t *dev,
+                                             uint32_t src_w, uint32_t src_h,
+                                             uint32_t fmt,
+                                             uint32_t dst_w, uint32_t dst_h);
 
 int               nv9x_minivdd_init(nv9x_device_t *dev);
 int               nv9x_minivdd_int10(nv9x_device_t *dev, nv9x_x86_regs_t *r);

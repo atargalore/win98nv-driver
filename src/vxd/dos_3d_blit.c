@@ -421,9 +421,12 @@ void nv9x_dos3d_destroy(nv9x_device_t *dev)
     dev->vbe = NULL;
 }
 
-int nv9x_dos3d_present_frame(nv9x_device_t *dev,
-                             uint32_t src_w, uint32_t src_h, uint32_t fmt,
-                             uint32_t dst_w, uint32_t dst_h)
+static const uint8_t g_dos_zero_page[4096] = { 0u };
+
+static int dos_present_internal(nv9x_device_t *dev,
+                                uint32_t src_w, uint32_t src_h, uint32_t fmt,
+                                uint32_t dst_w, uint32_t dst_h,
+                                int clear_on_present)
 {
     nv9x_dos_state_t *dos;
     nv9x_dos_rect_t vp;
@@ -452,6 +455,17 @@ int nv9x_dos3d_present_frame(nv9x_device_t *dev,
         return -ENODEV;
     }
 
+    if (clear_on_present != 0 && dev->bar1_lin != NULL) {
+        uint64_t bar1_limit = (dev->bar1_size <= (uint64_t)NV9X_BAR1_SIZE)
+                                  ? dev->bar1_size
+                                  : (uint64_t)NV9X_BAR1_SIZE;
+        uint64_t span = (uint64_t)(NV9X_DOS_PLANE_COUNT * NV9X_DOS_PLANE_SIZE);
+        if ((uint64_t)dos->dos_bar1_off >= bar1_limit ||
+            span > (bar1_limit - (uint64_t)dos->dos_bar1_off)) {
+            return -ERANGE;
+        }
+    }
+
     if (dev->disp != NULL) {
         const nv9x_disp_state_t *disp = (const nv9x_disp_state_t *)dev->disp;
         if (disp->scanout_gpu_va != 0ULL) {
@@ -462,14 +476,18 @@ int nv9x_dos3d_present_frame(nv9x_device_t *dev,
     nv9x_dos_compute_viewport(src_w, src_h, dst_w, dst_h,
                               dev->cfg.dos_scaling, &vp);
 
-    dirty_plane_mask = (uint32_t)dos->dirty_plane_mask;
-    for (p = 0u; p < NV9X_DOS_PLANE_COUNT; ++p) {
-        dirty_page_union |= (uint32_t)dos->dirty_page_mask[p];
-    }
-
-    rc = dos_sync_dirty_planes_to_bar1(dev, dos);
-    if (rc != 0) {
-        return rc;
+    if (clear_on_present != 0) {
+        dirty_plane_mask = 0x0Fu;
+        dirty_page_union = 0xFFFFu;
+    } else {
+        dirty_plane_mask = (uint32_t)dos->dirty_plane_mask;
+        for (p = 0u; p < NV9X_DOS_PLANE_COUNT; ++p) {
+            dirty_page_union |= (uint32_t)dos->dirty_page_mask[p];
+        }
+        rc = dos_sync_dirty_planes_to_bar1(dev, dos);
+        if (rc != 0) {
+            return rc;
+        }
     }
 
     is_planar = (fmt == NV9X_DOS_FMT_MODEX_PLANAR) ? 1u : 0u;
@@ -561,6 +579,21 @@ int nv9x_dos3d_present_frame(nv9x_device_t *dev,
         return rc;
     }
 
+    if (clear_on_present != 0) {
+        uint32_t pg;
+        if (dev->bar1_lin != NULL) {
+            for (p = 0u; p < NV9X_DOS_PLANE_COUNT; ++p) {
+                for (pg = 0u; pg < 16u; ++pg) {
+                    uint32_t bar1_off = dos->dos_bar1_off +
+                                        (p * NV9X_DOS_PLANE_SIZE) + (pg * 4096u);
+                    (void)dos_bar1_write_checked(dev, bar1_off,
+                                                 g_dos_zero_page, 4096u);
+                }
+            }
+        }
+        memset(dos->planes, 0, sizeof(dos->planes));
+    }
+
     dos->last_pb_dwords = pb.count_dwords;
     dos->last_cls_3d = dos->cls_3d;
     dos->last_dirty_plane_mask = dirty_plane_mask;
@@ -586,4 +619,18 @@ int nv9x_dos3d_present_frame(nv9x_device_t *dev,
     dos->dac_dirty = 0u;
 
     return 0;
+}
+
+int nv9x_dos3d_present_frame(nv9x_device_t *dev,
+                             uint32_t src_w, uint32_t src_h, uint32_t fmt,
+                             uint32_t dst_w, uint32_t dst_h)
+{
+    return dos_present_internal(dev, src_w, src_h, fmt, dst_w, dst_h, 0);
+}
+
+int nv9x_dos3d_present_cleared(nv9x_device_t *dev,
+                               uint32_t src_w, uint32_t src_h, uint32_t fmt,
+                               uint32_t dst_w, uint32_t dst_h)
+{
+    return dos_present_internal(dev, src_w, src_h, fmt, dst_w, dst_h, 1);
 }

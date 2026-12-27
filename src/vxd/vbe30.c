@@ -521,20 +521,6 @@ static int vbe_fn_4f02(nv9x_device_t *dev, nv9x_dos_state_t *dos,
         return -ENOSPC;
     }
 
-    /* Fail closed before clearing shadow planes if BAR1_DOS offset is invalid. */
-    if (dos->in_dos_fullscreen != 0u && dos->dos3d_ready != 0u &&
-        dev->gsp_ready != 0u && dev->bar1_lin != NULL) {
-        uint64_t bar1_limit = (dev->bar1_size <= (uint64_t)NV9X_BAR1_SIZE)
-                                  ? dev->bar1_size
-                                  : (uint64_t)NV9X_BAR1_SIZE;
-        uint64_t span = (uint64_t)(NV9X_DOS_PLANE_COUNT * NV9X_DOS_PLANE_SIZE);
-        if ((uint64_t)dos->dos_bar1_off >= bar1_limit ||
-            span > (bar1_limit - (uint64_t)dos->dos_bar1_off)) {
-            vbe_set_ax(r, NV9X_VBE_FAIL);
-            return -ERANGE;
-        }
-    }
-
     vbe_capture_snapshot(dos, vbe, &prev);
     prev_sched = vbe->scheduled_start_byte_off;
     prev_pending = vbe->flip_pending;
@@ -571,17 +557,24 @@ static int vbe_fn_4f02(nv9x_device_t *dev, nv9x_dos_state_t *dos,
     dos->display_start_addr = 0u;
     dos->display_start_byte_off = 0u;
 
-    if (!no_clear) {
-        uint32_t p;
-        memset(dos->planes, 0, sizeof(dos->planes));
-        dos->dirty_plane_mask = 0x0Fu;
-        for (p = 0u; p < NV9X_DOS_PLANE_COUNT; ++p) {
-            dos->dirty_page_mask[p] = 0xFFFFu;
+    if (!no_clear && dos->in_dos_fullscreen != 0u &&
+        dos->dos3d_ready != 0u && dev->gsp_ready != 0u) {
+        uint32_t dst_w = (dev->active_width > 0u) ? dev->active_width : 1024u;
+        uint32_t dst_h = (dev->active_height > 0u) ? dev->active_height : 768u;
+        rc = nv9x_dos3d_present_cleared(dev, dos->cur_width, dos->cur_height,
+                                        dos->cur_fmt, dst_w, dst_h);
+    } else {
+        if (!no_clear) {
+            uint32_t p;
+            memset(dos->planes, 0, sizeof(dos->planes));
+            dos->dirty_plane_mask = 0x0Fu;
+            for (p = 0u; p < NV9X_DOS_PLANE_COUNT; ++p) {
+                dos->dirty_page_mask[p] = 0xFFFFu;
+            }
+            dos->dirty_any = 1u;
         }
-        dos->dirty_any = 1u;
+        rc = vbe_present_if_fullscreen(dev, dos);
     }
-
-    rc = vbe_present_if_fullscreen(dev, dos);
     if (rc != 0) {
         vbe_restore_snapshot(dos, vbe, &prev);
         vbe->scheduled_start_byte_off = prev_sched;
@@ -1078,7 +1071,7 @@ uint8_t nv9x_vbe_io_in(nv9x_device_t *dev, uint16_t port)
 
     switch (vbe->io_index) {
     case NV9X_VBE_IO_INDEX_BANK_LO:
-        return vbe->io_bank_lo_latch;
+        return (uint8_t)(vbe->bank_idx & 0xFFu);
     case NV9X_VBE_IO_INDEX_BANK_HI:
         return (uint8_t)((vbe->bank_idx >> 8) & 0xFFu);
     case NV9X_VBE_IO_INDEX_START_B0:
