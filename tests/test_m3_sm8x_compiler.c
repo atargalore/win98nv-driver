@@ -46,6 +46,7 @@
 #define D3DSIO_CND        80u
 #define D3DSIO_DEF        81u
 #define D3DSIO_CMP        88u
+#define D3DSIO_BEM        89u
 #define D3DSIO_COMMENT(n) (0x0000FFFEu | (((uint32_t)(n)) << 16))
 #define D3DSIO_END        0x0000FFFFu
 
@@ -1005,16 +1006,24 @@ static void test_dx8_const_write_ps_tex_and_truncation(void)
     nv9x_shader_bin_t tmp;
     uint32_t vs_c0_dst[5];
     uint32_t ps_c7_dst[5];
-    uint32_t ps11_tex_c6[3];
-    uint32_t ps11_tex_r0[3];
-    uint32_t ps11_texcrd_r0[3];
-    uint32_t ps11_texbem_r0[4];
-    uint32_t ps11_texkill_r0[3];
-    uint32_t ps14_texld_c0[4];
-    uint32_t ps14_texld_t0[4];
-    uint32_t ps14_texcrd_c0[4];
-    uint32_t ps14_texcrd_bad_src_r[4];
-    uint32_t ps14_texcrd_bad_src_c[4];
+    uint32_t ps11_tex_c6[4];
+    uint32_t ps11_tex_r0[4];
+    uint32_t ps11_texcrd_r0[4];
+    uint32_t ps11_texbem_r0[5];
+    uint32_t ps11_texbem_bad_src_r[5];
+    uint32_t ps11_texbem_bad_src_c[5];
+    uint32_t ps11_texkill_r0[4];
+    uint32_t ps11_bem_bad[6];
+    uint32_t ps14_bem_t0[6];
+    uint32_t ps14_texkill_c0[4];
+    uint32_t ps14_texkill_v0[4];
+    uint32_t ps14_texld_c0[5];
+    uint32_t ps14_texld_t0[5];
+    uint32_t ps14_texld_bad_src_c[5];
+    uint32_t ps14_texld_bad_src_v[5];
+    uint32_t ps14_texcrd_c0[5];
+    uint32_t ps14_texcrd_bad_src_r[5];
+    uint32_t ps14_texcrd_bad_src_c[5];
     uint32_t vs_no_end[4];
     uint32_t ps_no_end[4];
     uint32_t vs_short_op[3];
@@ -1043,59 +1052,125 @@ static void test_dx8_const_write_ps_tex_and_truncation(void)
     ps11_tex_c6[0] = D3DPS_VER(1u, 1u);
     ps11_tex_c6[1] = D3DSIO_TEX;
     ps11_tex_c6[2] = enc_dst(D3DSPR_CONST, 6u, 0xFu, 0u, 0u);
-    assert(sm8x_compile_d3d_ps_bytecode(ps11_tex_c6, 3u, NV9X_SM_ARCH_GA102, &tmp) == -ENOTSUP);
+    ps11_tex_c6[3] = D3DSIO_END;
+    assert(sm8x_compile_d3d_ps_bytecode(ps11_tex_c6, 4u, NV9X_SM_ARCH_GA102, &tmp) == -ENOTSUP);
 
     ps11_tex_r0[0] = D3DPS_VER(1u, 1u);
     ps11_tex_r0[1] = D3DSIO_TEX;
     ps11_tex_r0[2] = enc_dst(D3DSPR_TEMP, 0u, 0xFu, 0u, 0u);
-    assert(sm8x_compile_d3d_ps_bytecode(ps11_tex_r0, 3u, NV9X_SM_ARCH_GA102, &tmp) == -ENOTSUP);
+    ps11_tex_r0[3] = D3DSIO_END;
+    assert(sm8x_compile_d3d_ps_bytecode(ps11_tex_r0, 4u, NV9X_SM_ARCH_GA102, &tmp) == -ENOTSUP);
 
     ps11_texcrd_r0[0] = D3DPS_VER(1u, 1u);
     ps11_texcrd_r0[1] = D3DSIO_TEXCOORD;
     ps11_texcrd_r0[2] = enc_dst(D3DSPR_TEMP, 0u, 0xFu, 0u, 0u);
-    assert(sm8x_compile_d3d_ps_bytecode(ps11_texcrd_r0, 3u, NV9X_SM_ARCH_GA102, &tmp) == -ENOTSUP);
+    ps11_texcrd_r0[3] = D3DSIO_END;
+    assert(sm8x_compile_d3d_ps_bytecode(ps11_texcrd_r0, 4u, NV9X_SM_ARCH_GA102, &tmp) == -ENOTSUP);
 
     ps11_texbem_r0[0] = D3DPS_VER(1u, 1u);
     ps11_texbem_r0[1] = D3DSIO_TEXBEM;
     ps11_texbem_r0[2] = enc_dst(D3DSPR_TEMP, 0u, 0xFu, 0u, 0u);
     ps11_texbem_r0[3] = enc_src(D3DSPR_ADDR, 0u, SWZ_XYZW, D3DSRCMOD_NONE, 0u);
-    assert(sm8x_compile_d3d_ps_bytecode(ps11_texbem_r0, 4u, NV9X_SM_ARCH_GA102, &tmp) == -ENOTSUP);
+    ps11_texbem_r0[4] = D3DSIO_END;
+    assert(sm8x_compile_d3d_ps_bytecode(ps11_texbem_r0, 5u, NV9X_SM_ARCH_GA102, &tmp) == -ENOTSUP);
+
+    ps11_texbem_bad_src_r[0] = D3DPS_VER(1u, 1u);
+    ps11_texbem_bad_src_r[1] = D3DSIO_TEXBEM;
+    ps11_texbem_bad_src_r[2] = enc_dst(D3DSPR_ADDR, 1u, 0xFu, 0u, 0u);
+    ps11_texbem_bad_src_r[3] = enc_src(D3DSPR_TEMP, 0u, SWZ_XYZW, D3DSRCMOD_NONE, 0u);
+    ps11_texbem_bad_src_r[4] = D3DSIO_END;
+    assert(sm8x_compile_d3d_ps_bytecode(ps11_texbem_bad_src_r, 5u, NV9X_SM_ARCH_GA102, &tmp) == -ENOTSUP);
+
+    ps11_texbem_bad_src_c[0] = D3DPS_VER(1u, 1u);
+    ps11_texbem_bad_src_c[1] = D3DSIO_TEXBEM;
+    ps11_texbem_bad_src_c[2] = enc_dst(D3DSPR_ADDR, 1u, 0xFu, 0u, 0u);
+    ps11_texbem_bad_src_c[3] = enc_src(D3DSPR_CONST, 0u, SWZ_XYZW, D3DSRCMOD_NONE, 0u);
+    ps11_texbem_bad_src_c[4] = D3DSIO_END;
+    assert(sm8x_compile_d3d_ps_bytecode(ps11_texbem_bad_src_c, 5u, NV9X_SM_ARCH_GA102, &tmp) == -ENOTSUP);
 
     ps11_texkill_r0[0] = D3DPS_VER(1u, 1u);
     ps11_texkill_r0[1] = D3DSIO_TEXKILL;
     ps11_texkill_r0[2] = enc_dst(D3DSPR_TEMP, 0u, 0x7u, 0u, 0u);
-    assert(sm8x_compile_d3d_ps_bytecode(ps11_texkill_r0, 3u, NV9X_SM_ARCH_GA102, &tmp) == -ENOTSUP);
+    ps11_texkill_r0[3] = D3DSIO_END;
+    assert(sm8x_compile_d3d_ps_bytecode(ps11_texkill_r0, 4u, NV9X_SM_ARCH_GA102, &tmp) == -ENOTSUP);
 
-    /* ps.1.4 texld/texcrd require temp dst (and texcrd requires t0..t5 src). */
+    ps11_bem_bad[0] = D3DPS_VER(1u, 1u);
+    ps11_bem_bad[1] = D3DSIO_BEM;
+    ps11_bem_bad[2] = enc_dst(D3DSPR_TEMP, 0u, 0x3u, 0u, 0u);
+    ps11_bem_bad[3] = enc_src(D3DSPR_ADDR, 0u, SWZ_XYZW, D3DSRCMOD_NONE, 0u);
+    ps11_bem_bad[4] = enc_src(D3DSPR_ADDR, 1u, SWZ_XYZW, D3DSRCMOD_NONE, 0u);
+    ps11_bem_bad[5] = D3DSIO_END;
+    assert(sm8x_compile_d3d_ps_bytecode(ps11_bem_bad, 6u, NV9X_SM_ARCH_GA102, &tmp) == -ENOTSUP);
+
+    /* ps.1.4 bem/texkill/texld/texcrd register-type validation (all with END). */
+    ps14_bem_t0[0] = D3DPS_VER(1u, 4u);
+    ps14_bem_t0[1] = D3DSIO_BEM;
+    ps14_bem_t0[2] = enc_dst(D3DSPR_ADDR, 0u, 0x3u, 0u, 0u);
+    ps14_bem_t0[3] = enc_src(D3DSPR_ADDR, 0u, SWZ_XYZW, D3DSRCMOD_NONE, 0u);
+    ps14_bem_t0[4] = enc_src(D3DSPR_ADDR, 1u, SWZ_XYZW, D3DSRCMOD_NONE, 0u);
+    ps14_bem_t0[5] = D3DSIO_END;
+    assert(sm8x_compile_d3d_ps_bytecode(ps14_bem_t0, 6u, NV9X_SM_ARCH_GA102, &tmp) == -ENOTSUP);
+
+    ps14_texkill_c0[0] = D3DPS_VER(1u, 4u);
+    ps14_texkill_c0[1] = D3DSIO_TEXKILL;
+    ps14_texkill_c0[2] = enc_dst(D3DSPR_CONST, 0u, 0x7u, 0u, 0u);
+    ps14_texkill_c0[3] = D3DSIO_END;
+    assert(sm8x_compile_d3d_ps_bytecode(ps14_texkill_c0, 4u, NV9X_SM_ARCH_GA102, &tmp) == -ENOTSUP);
+
+    ps14_texkill_v0[0] = D3DPS_VER(1u, 4u);
+    ps14_texkill_v0[1] = D3DSIO_TEXKILL;
+    ps14_texkill_v0[2] = enc_dst(D3DSPR_INPUT, 0u, 0x7u, 0u, 0u);
+    ps14_texkill_v0[3] = D3DSIO_END;
+    assert(sm8x_compile_d3d_ps_bytecode(ps14_texkill_v0, 4u, NV9X_SM_ARCH_GA102, &tmp) == -ENOTSUP);
+
     ps14_texld_c0[0] = D3DPS_VER(1u, 4u);
     ps14_texld_c0[1] = D3DSIO_TEX;
     ps14_texld_c0[2] = enc_dst(D3DSPR_CONST, 0u, 0xFu, 0u, 0u);
     ps14_texld_c0[3] = enc_src(D3DSPR_ADDR, 0u, SWZ_XYZW, D3DSRCMOD_NONE, 0u);
-    assert(sm8x_compile_d3d_ps_bytecode(ps14_texld_c0, 4u, NV9X_SM_ARCH_GA102, &tmp) == -ENOTSUP);
+    ps14_texld_c0[4] = D3DSIO_END;
+    assert(sm8x_compile_d3d_ps_bytecode(ps14_texld_c0, 5u, NV9X_SM_ARCH_GA102, &tmp) == -ENOTSUP);
 
     ps14_texld_t0[0] = D3DPS_VER(1u, 4u);
     ps14_texld_t0[1] = D3DSIO_TEX;
     ps14_texld_t0[2] = enc_dst(D3DSPR_ADDR, 0u, 0xFu, 0u, 0u);
     ps14_texld_t0[3] = enc_src(D3DSPR_ADDR, 1u, SWZ_XYZW, D3DSRCMOD_NONE, 0u);
-    assert(sm8x_compile_d3d_ps_bytecode(ps14_texld_t0, 4u, NV9X_SM_ARCH_GA102, &tmp) == -ENOTSUP);
+    ps14_texld_t0[4] = D3DSIO_END;
+    assert(sm8x_compile_d3d_ps_bytecode(ps14_texld_t0, 5u, NV9X_SM_ARCH_GA102, &tmp) == -ENOTSUP);
+
+    ps14_texld_bad_src_c[0] = D3DPS_VER(1u, 4u);
+    ps14_texld_bad_src_c[1] = D3DSIO_TEX;
+    ps14_texld_bad_src_c[2] = enc_dst(D3DSPR_TEMP, 0u, 0xFu, 0u, 0u);
+    ps14_texld_bad_src_c[3] = enc_src(D3DSPR_CONST, 0u, SWZ_XYZW, D3DSRCMOD_NONE, 0u);
+    ps14_texld_bad_src_c[4] = D3DSIO_END;
+    assert(sm8x_compile_d3d_ps_bytecode(ps14_texld_bad_src_c, 5u, NV9X_SM_ARCH_GA102, &tmp) == -ENOTSUP);
+
+    ps14_texld_bad_src_v[0] = D3DPS_VER(1u, 4u);
+    ps14_texld_bad_src_v[1] = D3DSIO_TEX;
+    ps14_texld_bad_src_v[2] = enc_dst(D3DSPR_TEMP, 0u, 0xFu, 0u, 0u);
+    ps14_texld_bad_src_v[3] = enc_src(D3DSPR_INPUT, 0u, SWZ_XYZW, D3DSRCMOD_NONE, 0u);
+    ps14_texld_bad_src_v[4] = D3DSIO_END;
+    assert(sm8x_compile_d3d_ps_bytecode(ps14_texld_bad_src_v, 5u, NV9X_SM_ARCH_GA102, &tmp) == -ENOTSUP);
 
     ps14_texcrd_c0[0] = D3DPS_VER(1u, 4u);
     ps14_texcrd_c0[1] = D3DSIO_TEXCOORD;
     ps14_texcrd_c0[2] = enc_dst(D3DSPR_CONST, 0u, 0x7u, 0u, 0u);
     ps14_texcrd_c0[3] = enc_src(D3DSPR_ADDR, 0u, SWZ_XYZW, D3DSRCMOD_NONE, 0u);
-    assert(sm8x_compile_d3d_ps_bytecode(ps14_texcrd_c0, 4u, NV9X_SM_ARCH_GA102, &tmp) == -ENOTSUP);
+    ps14_texcrd_c0[4] = D3DSIO_END;
+    assert(sm8x_compile_d3d_ps_bytecode(ps14_texcrd_c0, 5u, NV9X_SM_ARCH_GA102, &tmp) == -ENOTSUP);
 
     ps14_texcrd_bad_src_r[0] = D3DPS_VER(1u, 4u);
     ps14_texcrd_bad_src_r[1] = D3DSIO_TEXCOORD;
     ps14_texcrd_bad_src_r[2] = enc_dst(D3DSPR_TEMP, 0u, 0x7u, 0u, 0u);
     ps14_texcrd_bad_src_r[3] = enc_src(D3DSPR_TEMP, 1u, SWZ_XYZW, D3DSRCMOD_NONE, 0u);
-    assert(sm8x_compile_d3d_ps_bytecode(ps14_texcrd_bad_src_r, 4u, NV9X_SM_ARCH_GA102, &tmp) == -ENOTSUP);
+    ps14_texcrd_bad_src_r[4] = D3DSIO_END;
+    assert(sm8x_compile_d3d_ps_bytecode(ps14_texcrd_bad_src_r, 5u, NV9X_SM_ARCH_GA102, &tmp) == -ENOTSUP);
 
     ps14_texcrd_bad_src_c[0] = D3DPS_VER(1u, 4u);
     ps14_texcrd_bad_src_c[1] = D3DSIO_TEXCOORD;
     ps14_texcrd_bad_src_c[2] = enc_dst(D3DSPR_TEMP, 0u, 0x7u, 0u, 0u);
     ps14_texcrd_bad_src_c[3] = enc_src(D3DSPR_CONST, 0u, SWZ_XYZW, D3DSRCMOD_NONE, 0u);
-    assert(sm8x_compile_d3d_ps_bytecode(ps14_texcrd_bad_src_c, 4u, NV9X_SM_ARCH_GA102, &tmp) == -ENOTSUP);
+    ps14_texcrd_bad_src_c[4] = D3DSIO_END;
+    assert(sm8x_compile_d3d_ps_bytecode(ps14_texcrd_bad_src_c, 5u, NV9X_SM_ARCH_GA102, &tmp) == -ENOTSUP);
 
     /* Truncated DX8 streams (missing END, short operand, overflowing COMMENT). */
     vs_no_end[0] = D3DVS_VER(1u, 1u);

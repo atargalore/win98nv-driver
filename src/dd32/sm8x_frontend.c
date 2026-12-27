@@ -1676,14 +1676,19 @@ static int dx8_compile_common(const uint32_t *tokens, uint32_t count,
                 goto fail;
             }
             if (minor >= 4u) {
+                uint32_t src_tok = tokens[pos + 1u];
+                uint32_t stype = (src_tok >> 28) & 0x7u;
+                uint32_t snum = src_tok & 0x7FFu;
                 sm8x_ir_opnd_t u;
                 sm8x_ir_opnd_t v;
-                if (rtype != DX8_SPR_TEMP || dnum >= 6u) {
+                if (rtype != DX8_SPR_TEMP || dnum >= 6u ||
+                    ((stype != DX8_SPR_ADDR_OR_TEX && stype != DX8_SPR_TEMP) ||
+                     snum >= 6u)) {
                     rc = -ENOTSUP;
                     goto fail;
                 }
-                u = dx8_read_src_comp(st, tokens[pos + 1u], 0u, 0u);
-                v = dx8_read_src_comp(st, tokens[pos + 1u], 1u, 1u);
+                u = dx8_read_src_comp(st, src_tok, 0u, 0u);
+                v = dx8_read_src_comp(st, src_tok, 1u, 1u);
                 ir_emit_tex(&b, st->r_vreg[dnum], 0xFu, (uint8_t)dnum, u, v);
             } else {
                 if (rtype != DX8_SPR_ADDR_OR_TEX || dnum >= 6u) {
@@ -1703,6 +1708,9 @@ static int dx8_compile_common(const uint32_t *tokens, uint32_t count,
         case DX8_SIO_BEM: {
             uint32_t rtype = (dst_tok >> 28) & 0x7u;
             uint32_t dnum = dst_tok & 0x7FFu;
+            uint32_t src_tok = tokens[pos + 1u];
+            uint32_t stype = (src_tok >> 28) & 0x7u;
+            uint32_t snum = src_tok & 0x7FFu;
             sm8x_ir_opnd_t duv;
             if (is_ps == 0u) {
                 rc = -ENOTSUP;
@@ -1714,13 +1722,14 @@ static int dx8_compile_common(const uint32_t *tokens, uint32_t count,
                     goto fail;
                 }
             } else {
-                if (rtype != DX8_SPR_ADDR_OR_TEX || dnum >= 6u) {
+                if (rtype != DX8_SPR_ADDR_OR_TEX || dnum >= 6u ||
+                    stype != DX8_SPR_ADDR_OR_TEX || snum >= 6u) {
                     rc = -ENOTSUP;
                     goto fail;
                 }
             }
             dx8_ensure_tex_reg(st, dnum);
-            duv = dx8_read_src_comp(st, tokens[pos + 1u], 0u, 0u);
+            duv = dx8_read_src_comp(st, src_tok, 0u, 0u);
             ir_emit_texbem(&b,
                            (opc == DX8_SIO_BEM) ? st->r_vreg[dnum] : st->t_vreg[dnum],
                            0xFu, (uint8_t)dnum,
