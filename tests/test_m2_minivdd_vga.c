@@ -301,6 +301,10 @@ static void verify_modex_on_gpu(uint16_t pci_dev_id, uint32_t expected_cls_3d,
     assert(dos->shader_vs_gpu_va != 0ULL);
     assert(dos->shader_fs_gpu_va != 0ULL);
 
+    /* Enter DOS fullscreen before expecting live GPU blit/flip submissions. */
+    assert(nv9x_minivdd_focus_switch(&dev, 1u, 1) == 0);
+    assert(dos->in_dos_fullscreen == 1u);
+
     /* Enter Mode 13h then unchain into Mode-X 320x240. */
     memset(&r, 0, sizeof(r));
     r.eax = 0x0013u;
@@ -668,6 +672,168 @@ static void test_stage6_isolation_and_exit_cleanup(void)
     free(hw);
 }
 
+static void test_mode_switch_clear_syncs_bar1_dos(void)
+{
+    nv9x_device_t dev;
+    uint8_t *fw = NULL;
+    nv9x_mock_hw_t *hw = alloc_booted_mock(0x2206u, &fw, &dev, NV9X_STAGE_FULL);
+    nv9x_dos_state_t *dos = (nv9x_dos_state_t *)dev.dos;
+    nv9x_x86_regs_t r;
+    uint32_t i;
+
+    assert(nv9x_minivdd_focus_switch(&dev, 5u, 1) == 0);
+    memset(&r, 0, sizeof(r));
+    r.eax = 0x0013u;
+    assert(nv9x_minivdd_int10(&dev, &r) == 0);
+    vga_write_seq(&dev, 0x04u, 0x06u);
+
+    vga_write_seq(&dev, 0x02u, 0x01u);
+    nv9x_minivdd_vga_write8(&dev, 0xA0000u + 0x0010u, 0xAAu);
+    vga_write_seq(&dev, 0x02u, 0x02u);
+    nv9x_minivdd_vga_write8(&dev, 0xA0000u + 0x4500u, 0xBBu);
+    vga_write_seq(&dev, 0x02u, 0x04u);
+    nv9x_minivdd_vga_write8(&dev, 0xA0000u + 0x8000u, 0xCCu);
+    vga_write_seq(&dev, 0x02u, 0x08u);
+    nv9x_minivdd_vga_write8(&dev, 0xA0000u + 0xF000u, 0xDDu);
+    vga_write_crtc(&dev, 0x0Cu, 0x10u);
+
+    assert(hw->bar1_dos_shadow[0x0010u] == 0xAAu);
+    assert(hw->bar1_dos_shadow[NV9X_DOS_PLANE_SIZE + 0x4500u] == 0xBBu);
+    assert(hw->bar1_dos_shadow[(2u * NV9X_DOS_PLANE_SIZE) + 0x8000u] == 0xCCu);
+    assert(hw->bar1_dos_shadow[(3u * NV9X_DOS_PLANE_SIZE) + 0xF000u] == 0xDDu);
+
+    /* Mode switch with bit 7 clear (no_clear == 0) clears shadow AND BAR1_DOS. */
+    memset(&r, 0, sizeof(r));
+    r.eax = 0x0013u;
+    assert(nv9x_minivdd_int10(&dev, &r) == 0);
+    for (i = 0u; i < (uint32_t)sizeof(hw->bar1_dos_shadow); ++i) {
+        assert(hw->bar1_dos_shadow[i] == 0u);
+    }
+
+    /* Mode switch with bit 7 set (no_clear == 1) preserves VRAM contents. */
+    vga_write_seq(&dev, 0x04u, 0x06u);
+    vga_write_seq(&dev, 0x02u, 0x01u);
+    nv9x_minivdd_vga_write8(&dev, 0xA0000u + 0x0024u, 0x5Au);
+    vga_write_crtc(&dev, 0x0Cu, 0x04u);
+    assert(hw->bar1_dos_shadow[0x0024u] == 0x5Au);
+    memset(&r, 0, sizeof(r));
+    r.eax = 0x0093u; /* Mode 13h | no_clear */
+    assert(nv9x_minivdd_int10(&dev, &r) == 0);
+    assert(dos->planes[0][0x0024u] == 0x5Au);
+    assert(hw->bar1_dos_shadow[0x0024u] == 0x5Au);
+
+    assert(nv9x_vxd_system_exit(&dev) == 0);
+    free(fw);
+    free(hw);
+}
+
+static void test_non_fullscreen_does_not_clobber_desktop_scanout(void)
+{
+    nv9x_device_t dev;
+    uint8_t *fw = NULL;
+    nv9x_mock_hw_t *hw = alloc_booted_mock(0x2206u, &fw, &dev, NV9X_STAGE_FULL);
+    nv9x_dos_state_t *dos = (nv9x_dos_state_t *)dev.dos;
+    nv9x_x86_regs_t r;
+
+    /* Stage 7 init must not blit over desktop scanout 0x00000000. */
+    assert(dos->in_dos_fullscreen == 0u);
+    assert(dos->present_count == 0u);
+
+    /* Non-fullscreen INT 10h AH=00h and CRTC 0Ch/0Dh must not blit desktop scanout. */
+    memset(&r, 0, sizeof(r));
+    r.eax = 0x0003u;
+    assert(nv9x_minivdd_int10(&dev, &r) == 0);
+    memset(&r, 0, sizeof(r));
+    r.eax = 0x0013u;
+    assert(nv9x_minivdd_int10(&dev, &r) == 0);
+    vga_write_seq(&dev, 0x04u, 0x06u);
+    vga_write_seq(&dev, 0x02u, 0x01u);
+    nv9x_minivdd_vga_write8(&dev, 0xA0000u + 0x0008u, 0x77u);
+    vga_write_crtc(&dev, 0x0Cu, 0x20u);
+    assert(dos->present_count == 0u);
+    assert(dos->unswizzle_count == 0u);
+    assert(dos->dirty_any == 1u);
+
+    /* Entering fullscreen syncs pending shadow and submits first GPU blit. */
+    assert(nv9x_minivdd_focus_switch(&dev, 2u, 1) == 0);
+    assert(dos->present_count == 1u);
+    assert(dos->unswizzle_count == 1u);
+    assert(dos->dirty_any == 0u);
+    assert(hw->bar1_dos_shadow[0x0008u] == 0x77u);
+
+    assert(nv9x_vxd_system_exit(&dev) == 0);
+    free(fw);
+    free(hw);
+}
+
+static void test_bar1_sync_error_fails_closed_preserves_dirty_bits(void)
+{
+    nv9x_device_t dev;
+    uint8_t *fw = NULL;
+    nv9x_mock_hw_t *hw = alloc_booted_mock(0x2206u, &fw, &dev, NV9X_STAGE_FULL);
+    nv9x_dos_state_t *dos = (nv9x_dos_state_t *)dev.dos;
+    uint32_t slot = (dos->chan_handle & 0x00FFu) - 1u;
+    uint32_t saved_off;
+    uint32_t pre_present;
+    uint32_t pre_unswizzle;
+    uint64_t pre_fence;
+    uint32_t pre_dwords;
+    nv9x_x86_regs_t r;
+
+    assert(nv9x_minivdd_focus_switch(&dev, 3u, 1) == 0);
+    memset(&r, 0, sizeof(r));
+    r.eax = 0x0013u;
+    assert(nv9x_minivdd_int10(&dev, &r) == 0);
+    vga_write_seq(&dev, 0x04u, 0x06u);
+
+    /* Dirty plane 0 page 0 and plane 2 page 4. */
+    vga_write_seq(&dev, 0x02u, 0x01u);
+    nv9x_minivdd_vga_write8(&dev, 0xA0000u + 0x0010u, 0xE1u);
+    vga_write_seq(&dev, 0x02u, 0x04u);
+    nv9x_minivdd_vga_write8(&dev, 0xA0000u + 0x4010u, 0xE2u);
+
+    pre_present = dos->present_count;
+    pre_unswizzle = dos->unswizzle_count;
+    pre_fence = dos->last_fence;
+    pre_dwords = dev.gsp->channels[slot].submitted_dwords;
+
+    /* Force out-of-range BAR1_DOS offset so dos_bar1_write_checked returns -ERANGE. */
+    saved_off = dos->dos_bar1_off;
+    dos->dos_bar1_off = (uint32_t)dev.bar1_size - 4096u;
+    assert(nv9x_dos3d_present_frame(&dev, 320u, 240u,
+                                    NV9X_DOS_FMT_MODEX_PLANAR,
+                                    1024u, 768u) == -ERANGE);
+
+    /* Must fail closed: no GPU submit, counters unchanged, dirty bits intact. */
+    assert(dos->present_count == pre_present);
+    assert(dos->unswizzle_count == pre_unswizzle);
+    assert(dos->last_fence == pre_fence);
+    assert(dev.gsp->channels[slot].submitted_dwords == pre_dwords);
+    assert(dos->dirty_any == 1u);
+    assert(dos->dirty_plane_mask == 0x05u);
+    assert(dos->dirty_page_mask[0] == 0x0001u);
+    assert(dos->dirty_page_mask[2] == 0x0010u);
+
+    /* Restoring valid BAR1_DOS offset allows retry to sync, submit, and clear dirty bits. */
+    dos->dos_bar1_off = saved_off;
+    assert(nv9x_dos3d_present_frame(&dev, 320u, 240u,
+                                    NV9X_DOS_FMT_MODEX_PLANAR,
+                                    1024u, 768u) == 0);
+    assert(dos->present_count == pre_present + 1u);
+    assert(dos->unswizzle_count == pre_unswizzle + 1u);
+    assert(dev.gsp->channels[slot].submitted_dwords > pre_dwords);
+    assert(dos->dirty_any == 0u);
+    assert(dos->dirty_plane_mask == 0u);
+    assert(dos->dirty_page_mask[0] == 0u);
+    assert(dos->dirty_page_mask[2] == 0u);
+    assert(hw->bar1_dos_shadow[0x0010u] == 0xE1u);
+    assert(hw->bar1_dos_shadow[(2u * NV9X_DOS_PLANE_SIZE) + 0x4010u] == 0xE2u);
+
+    assert(nv9x_vxd_system_exit(&dev) == 0);
+    free(fw);
+    free(hw);
+}
+
 int main(void)
 {
     test_int10_no_vbios_text_mode13_modex_dac_font();
@@ -676,6 +842,9 @@ int main(void)
     test_port_3da_retrace_native_and_70hz();
     test_focus_switch_restores_desktop_preserves_dos_shadow();
     test_stage6_isolation_and_exit_cleanup();
+    test_mode_switch_clear_syncs_bar1_dos();
+    test_non_fullscreen_does_not_clobber_desktop_scanout();
+    test_bar1_sync_error_fails_closed_preserves_dirty_bits();
     printf("test_m2_minivdd_vga: PASS\n");
     return 0;
 }

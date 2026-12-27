@@ -92,13 +92,26 @@ static void dos_update_start_addr(nv9x_dos_state_t *dos)
     }
 }
 
+static void dos_clear_all_planes(nv9x_dos_state_t *dos)
+{
+    uint32_t p;
+
+    memset(dos->planes, 0, sizeof(dos->planes));
+    dos->dirty_plane_mask = 0x0Fu;
+    for (p = 0u; p < NV9X_DOS_PLANE_COUNT; ++p) {
+        dos->dirty_page_mask[p] = 0xFFFFu;
+    }
+    dos->dirty_any = 1u;
+}
+
 static void dos_present_current_if_ready(nv9x_device_t *dev,
                                          nv9x_dos_state_t *dos)
 {
     uint32_t dst_w;
     uint32_t dst_h;
 
-    if (dos->dos3d_ready == 0u || dev->gsp_ready == 0u) {
+    if (dos->in_dos_fullscreen == 0u ||
+        dos->dos3d_ready == 0u || dev->gsp_ready == 0u) {
         return;
     }
     if (dos->cur_width == 0u || dos->cur_height == 0u) {
@@ -194,7 +207,7 @@ static void dos_apply_mode(nv9x_device_t *dev, nv9x_dos_state_t *dos,
         dos->cur_bpp = 4u;
         dos->cur_fmt = NV9X_DOS_FMT_MODEX_PLANAR;
         if (!no_clear) {
-            memset(dos->planes, 0, sizeof(dos->planes));
+            dos_clear_all_planes(dos);
         }
         break;
 
@@ -210,7 +223,7 @@ static void dos_apply_mode(nv9x_device_t *dev, nv9x_dos_state_t *dos,
         dos->cur_bpp = 4u;
         dos->cur_fmt = NV9X_DOS_FMT_MODEX_PLANAR;
         if (!no_clear) {
-            memset(dos->planes, 0, sizeof(dos->planes));
+            dos_clear_all_planes(dos);
         }
         break;
 
@@ -226,7 +239,7 @@ static void dos_apply_mode(nv9x_device_t *dev, nv9x_dos_state_t *dos,
         dos->cur_bpp = 4u;
         dos->cur_fmt = NV9X_DOS_FMT_MODEX_PLANAR;
         if (!no_clear) {
-            memset(dos->planes, 0, sizeof(dos->planes));
+            dos_clear_all_planes(dos);
         }
         break;
 
@@ -242,7 +255,7 @@ static void dos_apply_mode(nv9x_device_t *dev, nv9x_dos_state_t *dos,
         dos->cur_bpp = 4u;
         dos->cur_fmt = NV9X_DOS_FMT_MODEX_PLANAR;
         if (!no_clear) {
-            memset(dos->planes, 0, sizeof(dos->planes));
+            dos_clear_all_planes(dos);
         }
         break;
 
@@ -262,7 +275,7 @@ static void dos_apply_mode(nv9x_device_t *dev, nv9x_dos_state_t *dos,
         dos->cur_fmt = NV9X_DOS_FMT_INDEXED_8;
         dos_load_default_dac(dos);
         if (!no_clear) {
-            memset(dos->planes, 0, sizeof(dos->planes));
+            dos_clear_all_planes(dos);
         }
         break;
 
