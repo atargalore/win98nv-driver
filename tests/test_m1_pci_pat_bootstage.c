@@ -382,7 +382,7 @@ static void test_pat_pte_failure_disables_wc(void)
     nv9x_device_t dev;
     uint64_t pat_before;
 
-    /* Failure on 3rd call (BAR1 Flip WC partition) reverts PAT MSR and leaves pat_wc_active == 0. */
+    /* Failure on 3rd call (BAR1 Flip WC partition) rolls back partitions 0..1 to UC BEFORE restoring PAT MSR. */
     nv9x_mock_hw_init(hw, 0x2206u, 0xFC000000ULL, 0xE0000000ULL,
                       0x10000000ULL, 0x280000000ULL);
     pat_before = hw->msr_pat;
@@ -392,13 +392,17 @@ static void test_pat_pte_failure_disables_wc(void)
     assert(nv9x_pci_claim_and_map(&dev) == 0);
     assert(nv9x_pat_enable_wc(&dev) == 0);
     assert(dev.pat_wc_active == 0u);
+    assert(hw->pat_restore_calls == 1u);
+    assert(hw->pte_last_uc_seq > 0u);
+    assert(hw->pte_last_uc_seq < hw->pat_restore_seq);
     assert(hw->msr_pat == pat_before);
     assert(strstr(hw->log_buf, "WC disabled") != NULL);
     assert(nv9x_mock_hw_query_mem_type(hw, dev.bar1_phys + 0x00000000ULL) == NV9X_MEM_TYPE_UC);
+    assert(nv9x_mock_hw_query_mem_type(hw, dev.bar1_phys + 0x02000000ULL) == NV9X_MEM_TYPE_UC);
     assert(nv9x_mock_hw_query_mem_type(hw, dev.bar1_phys + 0x0FF00000ULL) == NV9X_MEM_TYPE_UC);
     assert(nv9x_mock_hw_query_mem_type(hw, dev.bar0_phys + 0x00000000ULL) == NV9X_MEM_TYPE_UC);
 
-    /* Failure on 5th call (BAR1 UC tail) also reverts PAT MSR and leaves pat_wc_active == 0. */
+    /* Failure on 5th call (BAR1 UC tail) rolls back all 4 WC partitions individually BEFORE restoring PAT MSR. */
     nv9x_mock_hw_init(hw, 0x2206u, 0xFC000000ULL, 0xE0000000ULL,
                       0x10000000ULL, 0x280000000ULL);
     pat_before = hw->msr_pat;
@@ -408,9 +412,30 @@ static void test_pat_pte_failure_disables_wc(void)
     assert(nv9x_pci_claim_and_map(&dev) == 0);
     assert(nv9x_pat_enable_wc(&dev) == 0);
     assert(dev.pat_wc_active == 0u);
+    assert(hw->pat_restore_calls == 1u);
+    assert(hw->pte_last_uc_seq > 0u);
+    assert(hw->pte_last_uc_seq < hw->pat_restore_seq);
     assert(hw->msr_pat == pat_before);
     assert(strstr(hw->log_buf, "WC disabled") != NULL);
     assert(nv9x_mock_hw_query_mem_type(hw, dev.bar1_phys + 0x00000000ULL) == NV9X_MEM_TYPE_UC);
+    assert(nv9x_mock_hw_query_mem_type(hw, dev.bar1_phys + 0x08000000ULL) == NV9X_MEM_TYPE_UC);
+
+    /* Persistent rollback failure on a modified partition (call 5 = DOS UC rollback) must NOT restore orig_pat (WB). */
+    nv9x_mock_hw_init(hw, 0x2206u, 0xFC000000ULL, 0xE0000000ULL,
+                      0x10000000ULL, 0x280000000ULL);
+    hw->pte_fail_on_call = 3u;
+    hw->pte_fail_on_call_2 = 5u;
+    hw->pte_fail_rc = -EIO;
+    init_dev_default(&dev, hw);
+    assert(nv9x_pci_claim_and_map(&dev) == 0);
+    assert(nv9x_pat_enable_wc(&dev) == 0);
+    assert(dev.pat_wc_active == 0u);
+    assert(hw->pat_restore_calls == 0u);
+    assert(((hw->msr_pat >> 32) & 0xFFULL) == NV9X_MEM_TYPE_WC);
+    assert(strstr(hw->log_buf, "rollback failed") != NULL);
+    assert(strstr(hw->log_buf, "keeping IA32_PAT slot 4 as WC") != NULL);
+    assert(nv9x_mock_hw_query_mem_type(hw, dev.bar1_phys + NV9X_BAR1_SCANOUT_OFF) == NV9X_MEM_TYPE_UC);
+    assert(nv9x_mock_hw_query_mem_type(hw, dev.bar1_phys + NV9X_BAR1_DOS_OFF) == NV9X_MEM_TYPE_WC);
 
     /* Missing pte_set_mem_type callback must not falsely set pat_wc_active = 1. */
     nv9x_mock_hw_init(hw, 0x2206u, 0xFC000000ULL, 0xE0000000ULL,

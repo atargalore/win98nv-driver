@@ -734,7 +734,19 @@ int nv9x_pat_enable_wc(nv9x_device_t *dev)
                                  "WC disabled (no pte_set_mem_type op)");
             return 0;
         } else {
-            int pte_rc;
+            static const struct {
+                uint32_t off;
+                uint32_t size;
+            } wc_parts[4] = {
+                { NV9X_BAR1_SCANOUT_OFF,  NV9X_BAR1_SCANOUT_SIZE  },
+                { NV9X_BAR1_DOS_OFF,      NV9X_BAR1_DOS_SIZE      },
+                { NV9X_BAR1_FLIP_OFF,     NV9X_BAR1_FLIP_SIZE     },
+                { NV9X_BAR1_LOCKABLE_OFF, NV9X_BAR1_LOCKABLE_SIZE }
+            };
+            int pte_rc = 0;
+            uint32_t wc_done = 0u;
+            uint32_t i;
+            int rb_failed = 0;
 
             orig_pat = ops->msr_read(ops->ctx, NV9X_MSR_IA32_PAT);
             /* Preserve slots 0..3 (low 32 bits) and 5..7; program slot 4 (bits 39:32) to WC (0x01). */
@@ -744,23 +756,15 @@ int nv9x_pat_enable_wc(nv9x_device_t *dev)
             dev->pat_cur_msr = new_pat;
 
             bar1_bytes = (uint8_t *)dev->bar1_lin;
-            pte_rc = ops->pte_set_mem_type(ops->ctx,
-                                           bar1_bytes + NV9X_BAR1_SCANOUT_OFF,
-                                           NV9X_BAR1_SCANOUT_SIZE, NV9X_MEM_TYPE_WC);
-            if (pte_rc == 0) {
+            for (i = 0u; i < 4u; ++i) {
                 pte_rc = ops->pte_set_mem_type(ops->ctx,
-                                               bar1_bytes + NV9X_BAR1_DOS_OFF,
-                                               NV9X_BAR1_DOS_SIZE, NV9X_MEM_TYPE_WC);
-            }
-            if (pte_rc == 0) {
-                pte_rc = ops->pte_set_mem_type(ops->ctx,
-                                               bar1_bytes + NV9X_BAR1_FLIP_OFF,
-                                               NV9X_BAR1_FLIP_SIZE, NV9X_MEM_TYPE_WC);
-            }
-            if (pte_rc == 0) {
-                pte_rc = ops->pte_set_mem_type(ops->ctx,
-                                               bar1_bytes + NV9X_BAR1_LOCKABLE_OFF,
-                                               NV9X_BAR1_LOCKABLE_SIZE, NV9X_MEM_TYPE_WC);
+                                               bar1_bytes + wc_parts[i].off,
+                                               wc_parts[i].size,
+                                               NV9X_MEM_TYPE_WC);
+                if (pte_rc != 0) {
+                    break;
+                }
+                wc_done |= (1u << i);
             }
             /* Keep semaphore/notifier tail (0x0FF00000..0x0FFFFFFF) and BAR0 strictly UC. */
             if (pte_rc == 0) {
@@ -783,15 +787,37 @@ int nv9x_pat_enable_wc(nv9x_device_t *dev)
                 return 0;
             }
 
-            /* Roll back PAT MSR and keep BAR1/BAR0 UC so WC is never falsely advertised. */
-            ops->msr_write(ops->ctx, NV9X_MSR_IA32_PAT, orig_pat);
-            dev->pat_cur_msr = orig_pat;
-            (void)ops->pte_set_mem_type(ops->ctx, dev->bar1_lin,
-                                        NV9X_BAR1_SIZE, NV9X_MEM_TYPE_UC);
-            (void)ops->pte_set_mem_type(ops->ctx, dev->bar0_lin,
-                                        NV9X_BAR0_SIZE, NV9X_MEM_TYPE_UC);
-            (void)nv9x_log_write(dev, "PAT",
-                                 "WC disabled (pte_set_mem_type failed rc=%d)", pte_rc);
+            /*
+             * Roll back each modified BAR1 WC partition individually to UC FIRST.
+             * Only restore orig_pat afterward if every rollback succeeded, so live
+             * BAR1 mappings can never alias to slot 4's default WB (0x06) type.
+             */
+            for (i = 0u; i < 4u; ++i) {
+                if ((wc_done & (1u << i)) != 0u) {
+                    int rb_rc = ops->pte_set_mem_type(ops->ctx,
+                                                      bar1_bytes + wc_parts[i].off,
+                                                      wc_parts[i].size,
+                                                      NV9X_MEM_TYPE_UC);
+                    if (rb_rc != 0) {
+                        rb_failed = 1;
+                        (void)nv9x_log_write(dev, "PAT",
+                                             "ERROR: BAR1 partition %u UC rollback failed (rc=%d)",
+                                             i, rb_rc);
+                    }
+                }
+            }
+
+            if (rb_failed == 0) {
+                ops->msr_write(ops->ctx, NV9X_MSR_IA32_PAT, orig_pat);
+                dev->pat_cur_msr = orig_pat;
+                (void)nv9x_log_write(dev, "PAT",
+                                     "WC disabled (pte_set_mem_type failed rc=%d)", pte_rc);
+            } else {
+                /* Leave slot 4 as WC rather than turning live mappings into WB. */
+                (void)nv9x_log_write(dev, "PAT",
+                                     "ERROR: WC disabled; keeping IA32_PAT slot 4 as WC after rollback failure (init_rc=%d)",
+                                     pte_rc);
+            }
             return 0;
         }
     }

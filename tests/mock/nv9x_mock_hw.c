@@ -256,6 +256,11 @@ static void mock_msr_write(void *ctx, uint32_t msr, uint64_t val)
     hw->msr_write_count += 1u;
 
     if (msr == NV9X_MSR_IA32_PAT) {
+        if (((val >> 32) & 0xFFULL) != NV9X_MEM_TYPE_WC) {
+            hw->pat_restore_calls += 1u;
+            hw->mock_seq += 1u;
+            hw->pat_restore_seq = hw->mock_seq;
+        }
         hw->msr_pat = val;
         return;
     }
@@ -283,7 +288,8 @@ static int mock_pte_set_mem_type(void *ctx, void *lin_base, uint32_t size,
     uint32_t i;
 
     hw->pte_call_count += 1u;
-    if (hw->pte_fail_on_call != 0u && hw->pte_call_count == hw->pte_fail_on_call) {
+    if ((hw->pte_fail_on_call != 0u && hw->pte_call_count == hw->pte_fail_on_call) ||
+        (hw->pte_fail_on_call_2 != 0u && hw->pte_call_count == hw->pte_fail_on_call_2)) {
         return (hw->pte_fail_rc != 0) ? hw->pte_fail_rc : -EIO;
     }
 
@@ -305,6 +311,10 @@ static int mock_pte_set_mem_type(void *ctx, void *lin_base, uint32_t size,
     hw->pte_ranges[hw->pte_range_count].size = size;
     hw->pte_ranges[hw->pte_range_count].mem_type = mem_type;
     hw->pte_range_count += 1u;
+    if (mem_type == NV9X_MEM_TYPE_UC) {
+        hw->mock_seq += 1u;
+        hw->pte_last_uc_seq = hw->mock_seq;
+    }
     return 0;
 }
 

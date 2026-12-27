@@ -105,13 +105,18 @@ struct nv9x_mock_hw {
     uint64_t               msr_mtrr_physbase[NV9X_MOCK_MAX_MTRRS];
     uint64_t               msr_mtrr_physmask[NV9X_MOCK_MAX_MTRRS];
     uint32_t               msr_write_count;
+    uint32_t               mock_seq;
+    uint32_t               pat_restore_calls;
+    uint32_t               pat_restore_seq;
 
     /* Physical mappings & PTE memory types */
     nv9x_mock_map_t        maps[NV9X_MOCK_MAX_MAPS];
     nv9x_mock_pte_range_t  pte_ranges[NV9X_MOCK_MAX_PTE_RANGES];
     uint32_t               pte_range_count;
     uint32_t               pte_call_count;
+    uint32_t               pte_last_uc_seq;
     uint32_t               pte_fail_on_call;
+    uint32_t               pte_fail_on_call_2;
     int                    pte_fail_rc;
     uint64_t               next_lin_base;
 
