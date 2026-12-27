@@ -958,6 +958,7 @@ int      nv9x_disp_get_mode(const nv9x_device_t *dev,
 #define NV9X_DOS3D_METH_SET_FILTER      0x0338u
 #define NV9X_DOS3D_METH_SET_DIRTY_PAGES 0x033Cu
 #define NV9X_DOS3D_METH_SET_CLUT_GEN    0x0340u
+#define NV9X_DOS3D_METH_CLEAR_FIRST     0x037Cu /* Clear dst_gpu_va directly (no BAR1_DOS sample) */
 #define NV9X_DOS3D_METH_DRAW_QUAD       0x0380u
 
 typedef struct nv9x_dos_rect {

@@ -490,81 +490,117 @@ static int dos_present_internal(nv9x_device_t *dev,
         }
     }
 
-    is_planar = (fmt == NV9X_DOS_FMT_MODEX_PLANAR) ? 1u : 0u;
+    is_planar = (clear_on_present == 0 && fmt == NV9X_DOS_FMT_MODEX_PLANAR) ? 1u : 0u;
 
     nv9x_pb_init(&pb, dos->pb_scratch, NV9X_DOS_PB_SCRATCH_DWORDS);
     rc = nv9x_pb_emit_1(&pb, NV9X_SUBC_3D, NV9X_METH_SET_OBJECT, dos->cls_3d);
-    if (rc == 0) {
-        rc = nv9x_pb_emit_1(&pb, NV9X_SUBC_3D, NV9X_DOS3D_METH_SET_VS_ADDR_HI,
-                            (uint32_t)(dos->shader_vs_gpu_va >> 32));
-    }
-    if (rc == 0) {
-        rc = nv9x_pb_emit_1(&pb, NV9X_SUBC_3D, NV9X_DOS3D_METH_SET_VS_ADDR_LO,
-                            (uint32_t)(dos->shader_vs_gpu_va & 0xFFFFFFFFULL));
-    }
-    if (rc == 0) {
-        rc = nv9x_pb_emit_1(&pb, NV9X_SUBC_3D, NV9X_DOS3D_METH_SET_FS_ADDR_HI,
-                            (uint32_t)(dos->shader_fs_gpu_va >> 32));
-    }
-    if (rc == 0) {
-        rc = nv9x_pb_emit_1(&pb, NV9X_SUBC_3D, NV9X_DOS3D_METH_SET_FS_ADDR_LO,
-                            (uint32_t)(dos->shader_fs_gpu_va & 0xFFFFFFFFULL));
-    }
-    if (rc == 0) {
-        rc = nv9x_pb_emit_1(&pb, NV9X_SUBC_3D, NV9X_DOS3D_METH_SET_SRC_ADDR_HI,
-                            (uint32_t)(dos->fb_gpu_va >> 32));
-    }
-    if (rc == 0) {
-        rc = nv9x_pb_emit_1(&pb, NV9X_SUBC_3D, NV9X_DOS3D_METH_SET_SRC_ADDR_LO,
-                            (uint32_t)(dos->fb_gpu_va & 0xFFFFFFFFULL));
-    }
-    if (rc == 0) {
-        rc = nv9x_pb_emit_1(&pb, NV9X_SUBC_3D, NV9X_DOS3D_METH_SET_SRC_DIM,
-                            (src_w & 0xFFFFu) | ((src_h & 0xFFFFu) << 16));
-    }
-    if (rc == 0) {
-        rc = nv9x_pb_emit_1(&pb, NV9X_SUBC_3D, NV9X_DOS3D_METH_SET_SRC_FMT,
-                            (fmt & 0xFFu) | (is_planar << 8) |
-                            ((dirty_plane_mask & 0x0Fu) << 16));
-    }
-    if (rc == 0) {
-        rc = nv9x_pb_emit_1(&pb, NV9X_SUBC_3D, NV9X_DOS3D_METH_SET_START_OFF,
-                            dos->display_start_byte_off);
-    }
-    if (rc == 0) {
-        rc = nv9x_pb_emit_1(&pb, NV9X_SUBC_3D, NV9X_DOS3D_METH_SET_DST_ADDR_HI,
-                            (uint32_t)(dst_gpu_va >> 32));
-    }
-    if (rc == 0) {
-        rc = nv9x_pb_emit_1(&pb, NV9X_SUBC_3D, NV9X_DOS3D_METH_SET_DST_ADDR_LO,
-                            (uint32_t)(dst_gpu_va & 0xFFFFFFFFULL));
-    }
-    if (rc == 0) {
-        rc = nv9x_pb_emit_1(&pb, NV9X_SUBC_3D, NV9X_DOS3D_METH_SET_DST_DIM,
-                            (dst_w & 0xFFFFu) | ((dst_h & 0xFFFFu) << 16));
-    }
-    if (rc == 0) {
-        rc = nv9x_pb_emit_1(&pb, NV9X_SUBC_3D, NV9X_DOS3D_METH_SET_VP_ORIGIN,
-                            (vp.x & 0xFFFFu) | ((vp.y & 0xFFFFu) << 16));
-    }
-    if (rc == 0) {
-        rc = nv9x_pb_emit_1(&pb, NV9X_SUBC_3D, NV9X_DOS3D_METH_SET_VP_SIZE,
-                            (vp.w & 0xFFFFu) | ((vp.h & 0xFFFFu) << 16));
-    }
-    if (rc == 0) {
-        rc = nv9x_pb_emit_1(&pb, NV9X_SUBC_3D, NV9X_DOS3D_METH_SET_FILTER,
-                            (dev->cfg.dos_filter != 0u) ? 1u : 0u);
-    }
-    if (rc == 0) {
-        rc = nv9x_pb_emit_1(&pb, NV9X_SUBC_3D, NV9X_DOS3D_METH_SET_DIRTY_PAGES,
-                            dirty_page_union);
-    }
-    if (rc == 0) {
-        rc = nv9x_pb_emit_1(&pb, NV9X_SUBC_3D, NV9X_DOS3D_METH_SET_CLUT_GEN,
-                            dos->dac_generation);
-    }
-    if (rc == 0) {
-        rc = nv9x_pb_emit_1(&pb, NV9X_SUBC_3D, NV9X_DOS3D_METH_DRAW_QUAD, 4u);
+    if (clear_on_present != 0) {
+        /* Clear destination directly without sampling stale BAR1_DOS memory. */
+        if (rc == 0) {
+            rc = nv9x_pb_emit_1(&pb, NV9X_SUBC_3D, NV9X_DOS3D_METH_SET_DST_ADDR_HI,
+                                (uint32_t)(dst_gpu_va >> 32));
+        }
+        if (rc == 0) {
+            rc = nv9x_pb_emit_1(&pb, NV9X_SUBC_3D, NV9X_DOS3D_METH_SET_DST_ADDR_LO,
+                                (uint32_t)(dst_gpu_va & 0xFFFFFFFFULL));
+        }
+        if (rc == 0) {
+            rc = nv9x_pb_emit_1(&pb, NV9X_SUBC_3D, NV9X_DOS3D_METH_SET_DST_DIM,
+                                (dst_w & 0xFFFFu) | ((dst_h & 0xFFFFu) << 16));
+        }
+        if (rc == 0) {
+            rc = nv9x_pb_emit_1(&pb, NV9X_SUBC_3D, NV9X_DOS3D_METH_SET_VP_ORIGIN,
+                                (vp.x & 0xFFFFu) | ((vp.y & 0xFFFFu) << 16));
+        }
+        if (rc == 0) {
+            rc = nv9x_pb_emit_1(&pb, NV9X_SUBC_3D, NV9X_DOS3D_METH_SET_VP_SIZE,
+                                (vp.w & 0xFFFFu) | ((vp.h & 0xFFFFu) << 16));
+        }
+        if (rc == 0) {
+            rc = nv9x_pb_emit_1(&pb, NV9X_SUBC_3D, NV9X_DOS3D_METH_SET_DIRTY_PAGES,
+                                dirty_page_union);
+        }
+        if (rc == 0) {
+            rc = nv9x_pb_emit_1(&pb, NV9X_SUBC_3D, NV9X_DOS3D_METH_SET_CLUT_GEN,
+                                dos->dac_generation);
+        }
+        if (rc == 0) {
+            rc = nv9x_pb_emit_1(&pb, NV9X_SUBC_3D, NV9X_DOS3D_METH_CLEAR_FIRST,
+                                0x00000000u);
+        }
+    } else {
+        if (rc == 0) {
+            rc = nv9x_pb_emit_1(&pb, NV9X_SUBC_3D, NV9X_DOS3D_METH_SET_VS_ADDR_HI,
+                                (uint32_t)(dos->shader_vs_gpu_va >> 32));
+        }
+        if (rc == 0) {
+            rc = nv9x_pb_emit_1(&pb, NV9X_SUBC_3D, NV9X_DOS3D_METH_SET_VS_ADDR_LO,
+                                (uint32_t)(dos->shader_vs_gpu_va & 0xFFFFFFFFULL));
+        }
+        if (rc == 0) {
+            rc = nv9x_pb_emit_1(&pb, NV9X_SUBC_3D, NV9X_DOS3D_METH_SET_FS_ADDR_HI,
+                                (uint32_t)(dos->shader_fs_gpu_va >> 32));
+        }
+        if (rc == 0) {
+            rc = nv9x_pb_emit_1(&pb, NV9X_SUBC_3D, NV9X_DOS3D_METH_SET_FS_ADDR_LO,
+                                (uint32_t)(dos->shader_fs_gpu_va & 0xFFFFFFFFULL));
+        }
+        if (rc == 0) {
+            rc = nv9x_pb_emit_1(&pb, NV9X_SUBC_3D, NV9X_DOS3D_METH_SET_SRC_ADDR_HI,
+                                (uint32_t)(dos->fb_gpu_va >> 32));
+        }
+        if (rc == 0) {
+            rc = nv9x_pb_emit_1(&pb, NV9X_SUBC_3D, NV9X_DOS3D_METH_SET_SRC_ADDR_LO,
+                                (uint32_t)(dos->fb_gpu_va & 0xFFFFFFFFULL));
+        }
+        if (rc == 0) {
+            rc = nv9x_pb_emit_1(&pb, NV9X_SUBC_3D, NV9X_DOS3D_METH_SET_SRC_DIM,
+                                (src_w & 0xFFFFu) | ((src_h & 0xFFFFu) << 16));
+        }
+        if (rc == 0) {
+            rc = nv9x_pb_emit_1(&pb, NV9X_SUBC_3D, NV9X_DOS3D_METH_SET_SRC_FMT,
+                                (fmt & 0xFFu) | (is_planar << 8) |
+                                ((dirty_plane_mask & 0x0Fu) << 16));
+        }
+        if (rc == 0) {
+            rc = nv9x_pb_emit_1(&pb, NV9X_SUBC_3D, NV9X_DOS3D_METH_SET_START_OFF,
+                                dos->display_start_byte_off);
+        }
+        if (rc == 0) {
+            rc = nv9x_pb_emit_1(&pb, NV9X_SUBC_3D, NV9X_DOS3D_METH_SET_DST_ADDR_HI,
+                                (uint32_t)(dst_gpu_va >> 32));
+        }
+        if (rc == 0) {
+            rc = nv9x_pb_emit_1(&pb, NV9X_SUBC_3D, NV9X_DOS3D_METH_SET_DST_ADDR_LO,
+                                (uint32_t)(dst_gpu_va & 0xFFFFFFFFULL));
+        }
+        if (rc == 0) {
+            rc = nv9x_pb_emit_1(&pb, NV9X_SUBC_3D, NV9X_DOS3D_METH_SET_DST_DIM,
+                                (dst_w & 0xFFFFu) | ((dst_h & 0xFFFFu) << 16));
+        }
+        if (rc == 0) {
+            rc = nv9x_pb_emit_1(&pb, NV9X_SUBC_3D, NV9X_DOS3D_METH_SET_VP_ORIGIN,
+                                (vp.x & 0xFFFFu) | ((vp.y & 0xFFFFu) << 16));
+        }
+        if (rc == 0) {
+            rc = nv9x_pb_emit_1(&pb, NV9X_SUBC_3D, NV9X_DOS3D_METH_SET_VP_SIZE,
+                                (vp.w & 0xFFFFu) | ((vp.h & 0xFFFFu) << 16));
+        }
+        if (rc == 0) {
+            rc = nv9x_pb_emit_1(&pb, NV9X_SUBC_3D, NV9X_DOS3D_METH_SET_FILTER,
+                                (dev->cfg.dos_filter != 0u) ? 1u : 0u);
+        }
+        if (rc == 0) {
+            rc = nv9x_pb_emit_1(&pb, NV9X_SUBC_3D, NV9X_DOS3D_METH_SET_DIRTY_PAGES,
+                                dirty_page_union);
+        }
+        if (rc == 0) {
+            rc = nv9x_pb_emit_1(&pb, NV9X_SUBC_3D, NV9X_DOS3D_METH_SET_CLUT_GEN,
+                                dos->dac_generation);
+        }
+        if (rc == 0) {
+            rc = nv9x_pb_emit_1(&pb, NV9X_SUBC_3D, NV9X_DOS3D_METH_DRAW_QUAD, 4u);
+        }
     }
     if (rc != 0) {
         return -ENOSPC;
@@ -580,35 +616,74 @@ static int dos_present_internal(nv9x_device_t *dev,
     }
 
     if (clear_on_present != 0) {
+        nv9x_fence_req_t freq;
         uint32_t pg;
+        int bar1_rc = 0;
+
+        /* Wait for clear completion so async GPU never races with BAR1 zeroing. */
+        memset(&freq, 0, sizeof(freq));
+        freq.chan_handle = dos->chan_handle;
+        freq.fence = fence;
+        freq.timeout_ms = 100u;
+        rc = nv9x_chan_wait_fence(dev, NV9X_DOS_KERNEL_PID, &freq);
+        if (rc != 0) {
+            return rc;
+        }
+
+        memset(dos->planes, 0, sizeof(dos->planes));
         if (dev->bar1_lin != NULL) {
-            for (p = 0u; p < NV9X_DOS_PLANE_COUNT; ++p) {
+            for (p = 0u; p < NV9X_DOS_PLANE_COUNT && bar1_rc == 0; ++p) {
                 for (pg = 0u; pg < 16u; ++pg) {
                     uint32_t bar1_off = dos->dos_bar1_off +
                                         (p * NV9X_DOS_PLANE_SIZE) + (pg * 4096u);
-                    (void)dos_bar1_write_checked(dev, bar1_off,
-                                                 g_dos_zero_page, 4096u);
+                    bar1_rc = dos_bar1_write_checked(dev, bar1_off,
+                                                     g_dos_zero_page, 4096u);
+                    if (bar1_rc != 0) {
+                        break;
+                    }
                 }
             }
         }
-        memset(dos->planes, 0, sizeof(dos->planes));
-    }
+        dos->last_pb_dwords = pb.count_dwords;
+        dos->last_cls_3d = dos->cls_3d;
+        dos->last_dirty_plane_mask = dirty_plane_mask;
+        dos->last_dirty_page_union = dirty_page_union;
+        dos->last_fence = fence;
+        dos->last_viewport = vp;
+        dos->last_src_w = src_w;
+        dos->last_src_h = src_h;
+        dos->last_src_fmt = fmt;
+        dos->last_dst_w = dst_w;
+        dos->last_dst_h = dst_h;
+        dos->last_presented_start_off = dos->display_start_byte_off;
+        dos->present_count += 1u;
 
-    dos->last_pb_dwords = pb.count_dwords;
-    dos->last_cls_3d = dos->cls_3d;
-    dos->last_dirty_plane_mask = dirty_plane_mask;
-    dos->last_dirty_page_union = dirty_page_union;
-    dos->last_fence = fence;
-    dos->last_viewport = vp;
-    dos->last_src_w = src_w;
-    dos->last_src_h = src_h;
-    dos->last_src_fmt = fmt;
-    dos->last_dst_w = dst_w;
-    dos->last_dst_h = dst_h;
-    dos->last_presented_start_off = dos->display_start_byte_off;
-    dos->present_count += 1u;
-    if (is_planar != 0u) {
-        dos->unswizzle_count += 1u;
+        if (bar1_rc != 0) {
+            /* Keep all pages dirty so the next present retries zeroing BAR1_DOS. */
+            dos->dirty_plane_mask = 0x0Fu;
+            for (p = 0u; p < NV9X_DOS_PLANE_COUNT; ++p) {
+                dos->dirty_page_mask[p] = 0xFFFFu;
+            }
+            dos->dirty_any = 1u;
+            return bar1_rc;
+        }
+    } else {
+        dos->last_pb_dwords = pb.count_dwords;
+        dos->last_cls_3d = dos->cls_3d;
+        dos->last_dirty_plane_mask = dirty_plane_mask;
+        dos->last_dirty_page_union = dirty_page_union;
+        dos->last_fence = fence;
+        dos->last_viewport = vp;
+        dos->last_src_w = src_w;
+        dos->last_src_h = src_h;
+        dos->last_src_fmt = fmt;
+        dos->last_dst_w = dst_w;
+        dos->last_dst_h = dst_h;
+        dos->last_presented_start_off = dos->display_start_byte_off;
+        dos->present_count += 1u;
+        if (is_planar != 0u) {
+            dos->unswizzle_count += 1u;
+        }
     }
 
     dos->dirty_any = 0u;

@@ -9,6 +9,7 @@
 #include "nv9x_abi.h"
 #include "nv9x_config.h"
 #include "nv9x_pci_ids.h"
+#include "nv9x_pushbuf.h"
 #include "nv9x_mock_hw.h"
 #include "vxd_platform.h"
 
@@ -1135,17 +1136,46 @@ static void test_present_error_rolls_back_4f02_and_4f07(void)
     assert(hw->bar1_dos_shadow[0x10u] == 0x77u);
     dev.gsp->channels[pre_slot].in_use = 1u;
 
-    /* (d) Once healthy, 4F02h BX=0x4101 succeeds and zeroes BOTH planes and BAR1_DOS. */
+    /* (d) Once healthy, 4F02h BX=0x4101 emits CLEAR_FIRST (no DRAW_QUAD/BAR1_DOS sample)
+       and zeroes BOTH planes, dirty masks, and BAR1_DOS. */
     memset(&r, 0, sizeof(r));
     r.eax = 0x4F02u;
     r.ebx = 0x4101u;
     assert(nv9x_vbe_dispatch(&dev, &r) == 0);
     assert((r.eax & 0xFFFFu) == 0x004Fu);
     assert(dos->vbe.current_mode == 0x0101u);
+    {
+        uint32_t found_clear = 0u;
+        uint32_t found_draw_quad = 0u;
+        uint32_t found_src_addr = 0u;
+        for (i = 0u; i + 1u < dos->last_pb_dwords; ++i) {
+            uint32_t hdr = dos->pb_scratch[i];
+            uint32_t meth = (hdr & 0x1FFFu) << 2;
+            uint32_t subc = (hdr >> 13) & 0x7u;
+            if (subc == NV9X_SUBC_3D && meth == NV9X_DOS3D_METH_CLEAR_FIRST &&
+                dos->pb_scratch[i + 1u] == 0x00000000u) {
+                found_clear = 1u;
+            }
+            if (subc == NV9X_SUBC_3D && meth == NV9X_DOS3D_METH_DRAW_QUAD) {
+                found_draw_quad = 1u;
+            }
+            if (subc == NV9X_SUBC_3D &&
+                (meth == NV9X_DOS3D_METH_SET_SRC_ADDR_HI ||
+                 meth == NV9X_DOS3D_METH_SET_SRC_ADDR_LO)) {
+                found_src_addr = 1u;
+            }
+        }
+        assert(found_clear == 1u);
+        assert(found_draw_quad == 0u);
+        assert(found_src_addr == 0u);
+    }
     assert(dos->planes[0][0x10u] == 0u);
     assert(dos->planes[2][0x3010u] == 0u);
     assert(dos->dirty_any == 0u);
     assert(dos->dirty_plane_mask == 0u);
+    for (i = 0u; i < NV9X_DOS_PLANE_COUNT; ++i) {
+        assert(dos->dirty_page_mask[i] == 0u);
+    }
     for (i = 0u; i < (uint32_t)sizeof(hw->bar1_dos_shadow); ++i) {
         assert(hw->bar1_dos_shadow[i] == 0u);
     }
