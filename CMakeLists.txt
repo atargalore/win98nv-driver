@@ -22,6 +22,8 @@ target_include_directories(nv9x_common PUBLIC
 add_library(nv9x_vxd_core STATIC
     src/vxd/pci_bar_pat.c
     src/vxd/vram_vmm.c
+    src/vxd/gsp_radix3.c
+    src/vxd/gsp_boot_rpc.c
     src/vxd/vxd_main.c
 )
 target_include_directories(nv9x_vxd_core PUBLIC
@@ -63,4 +65,10 @@ if(NV9X_BUILD_TESTS AND NOT CMAKE_CROSSCOMPILING)
     )
     target_link_libraries(test_m1_vram_vmm PRIVATE nv9x_vxd_core nv9x_mock_hw)
     add_test(NAME test_m1_vram_vmm COMMAND test_m1_vram_vmm)
+
+    add_executable(test_m1_gsp_rpc
+        tests/test_m1_gsp_rpc.c
+    )
+    target_link_libraries(test_m1_gsp_rpc PRIVATE nv9x_vxd_core nv9x_mock_hw)
+    add_test(NAME test_m1_gsp_rpc COMMAND test_m1_gsp_rpc)
 endif()

@@ -426,6 +426,235 @@ static void mock_record_mmio(nv9x_mock_hw_t *hw, uint32_t offset,
     hw->mmio_log_count += 1u;
 }
 
+static uint32_t mock_gsp_checksum(const uint8_t *buf, uint32_t bytes)
+{
+    uint32_t sum = 0u;
+    uint32_t i;
+    uint32_t dwords = bytes / 4u;
+
+    for (i = 0u; i < dwords; ++i) {
+        sum += mock_read_le32(buf + (i * 4u));
+    }
+    return 0u - sum;
+}
+
+static void mock_gsp_push_msgq_frame(nv9x_mock_hw_t *hw, uint32_t fn,
+                                     uint32_t seq, uint32_t result,
+                                     uint32_t spare,
+                                     const uint8_t *data, uint32_t data_len)
+{
+    const nv9x_gsp_boot_args_t *args;
+    uint8_t *msgq_base;
+    uint8_t *elem_buf = hw->gsp_msgq_work;
+    nv9x_gsp_msgq_elem_t *elem;
+    uint32_t slot;
+    uint32_t total_len;
+    uint32_t padded_len;
+
+    if (hw->gsp_boot_args_addr == 0ULL) {
+        return;
+    }
+    args = (const nv9x_gsp_boot_args_t *)(uintptr_t)hw->gsp_boot_args_addr;
+    if (args->magic != NV9X_GSP_BOOT_ARGS_MAGIC || args->msgq_addr == 0ULL ||
+        args->msgq_num_pages == 0u) {
+        return;
+    }
+    if (data_len > NV9X_GSP_RPC_MAX_CHUNK_DATA) {
+        data_len = NV9X_GSP_RPC_MAX_CHUNK_DATA;
+    }
+
+    memset(elem_buf, 0, NV9X_GSP_MSGQ_PAGE_SIZE);
+    elem = (nv9x_gsp_msgq_elem_t *)elem_buf;
+    elem->seq_num = hw->gsp_tx_seq++;
+    elem->elem_count = 1u;
+    elem->rpc.header_version = NV9X_GSP_RPC_HDR_VERSION;
+    elem->rpc.signature = NV9X_GSP_RPC_SIGNATURE;
+    elem->rpc.length = NV9X_GSP_RPC_MSG_HDR_SIZE + data_len;
+    elem->rpc.function = fn;
+    elem->rpc.rpc_result = result;
+    elem->rpc.rpc_result_private = 0u;
+    elem->rpc.sequence = seq;
+    elem->rpc.spare = spare;
+    if (data != NULL && data_len > 0u) {
+        memcpy(elem_buf + sizeof(nv9x_gsp_msgq_elem_t), data, data_len);
+    }
+
+    total_len = (uint32_t)sizeof(nv9x_gsp_msgq_elem_t) + data_len;
+    padded_len = (total_len + 3u) & ~3u;
+    elem->checksum = 0u;
+    elem->checksum = mock_gsp_checksum(elem_buf, padded_len);
+
+    slot = hw->gsp_msgq_tx_head % args->msgq_num_pages;
+    msgq_base = (uint8_t *)(uintptr_t)args->msgq_addr;
+    memcpy(msgq_base + (slot * NV9X_GSP_MSGQ_PAGE_SIZE),
+           elem_buf, NV9X_GSP_MSGQ_PAGE_SIZE);
+    hw->gsp_msgq_tx_head = (slot + 1u) % args->msgq_num_pages;
+    hw->gsp_queue_head[1] = hw->gsp_msgq_tx_head;
+}
+
+static void mock_gsp_send_reply(nv9x_mock_hw_t *hw, uint32_t fn, uint32_t seq,
+                                uint32_t result, const uint8_t *rsp,
+                                uint32_t rsp_len)
+{
+    uint32_t off = 0u;
+    uint32_t chunk;
+
+    if (rsp_len <= NV9X_GSP_RPC_MAX_CHUNK_DATA) {
+        mock_gsp_push_msgq_frame(hw, fn, seq, result, 0u, rsp, rsp_len);
+        return;
+    }
+
+    /* Initial frame carries total unchunked response length in rpc.spare. */
+    chunk = NV9X_GSP_RPC_MAX_CHUNK_DATA;
+    mock_gsp_push_msgq_frame(hw, fn, seq, result, rsp_len, rsp, chunk);
+    off = chunk;
+    while (off < rsp_len) {
+        uint32_t rem = rsp_len - off;
+        chunk = (rem > NV9X_GSP_RPC_MAX_CHUNK_DATA)
+                    ? NV9X_GSP_RPC_MAX_CHUNK_DATA
+                    : rem;
+        mock_gsp_push_msgq_frame(hw, NV9X_RPC_FN_CONTINUATION_RECORD,
+                                 seq, 0u, off, rsp + off, chunk);
+        off += chunk;
+    }
+}
+
+static void mock_gsp_dispatch_rpc(nv9x_mock_hw_t *hw)
+{
+    uint32_t fn = hw->gsp_rpc_rx_fn;
+    uint32_t seq = hw->gsp_rpc_rx_seq;
+
+    hw->gsp_rpc_rx_count += 1u;
+    if (fn == hw->gsp_rpc_echo_fn && fn != 0u) {
+        mock_gsp_send_reply(hw, fn, seq, 0u,
+                            hw->gsp_rpc_rsp_buf, hw->gsp_rpc_rsp_len);
+        return;
+    }
+    if (fn == NV9X_RPC_FN_GET_GSP_STATIC_INFO) {
+        nv9x_gsp_static_info_t info;
+        memset(&info, 0, sizeof(info));
+        info.fb_length = hw->vram_bytes;
+        info.wpr2_lo = NV9X_WPR2_DECODE_ADDR(hw->wpr2_lo_reg);
+        info.wpr2_hi = NV9X_WPR2_DECODE_ADDR(hw->wpr2_hi_reg);
+        info.pmc_boot_0 = hw->pmc_boot_0;
+        info.branch_major = NV9X_GSP_BRANCH_MAJOR;
+        info.gpc_count = 7u;
+        info.tpc_count = 34u;
+        info.active_head_mask = 1u;
+        mock_gsp_send_reply(hw, fn, seq, 0u,
+                            (const uint8_t *)&info, (uint32_t)sizeof(info));
+        return;
+    }
+    if (fn == NV9X_RPC_FN_GSP_SET_SYSTEM_INFO ||
+        fn == NV9X_RPC_FN_GSP_RM_ALLOC ||
+        fn == NV9X_RPC_FN_GSP_RM_CONTROL ||
+        fn == NV9X_RPC_FN_FREE ||
+        fn == NV9X_RPC_FN_UNLOADING_GUEST_DRIVER) {
+        mock_gsp_send_reply(hw, fn, seq, 0u, NULL, 0u);
+        return;
+    }
+    mock_gsp_send_reply(hw, fn, seq, 0x0000001Fu, NULL, 0u);
+}
+
+static void mock_gsp_drain_cmdq(nv9x_mock_hw_t *hw, uint32_t new_head)
+{
+    const nv9x_gsp_boot_args_t *args;
+    const uint8_t *cmdq_base;
+    uint32_t guard = 0u;
+
+    if (hw->gsp_boot_args_addr == 0ULL) {
+        return;
+    }
+    args = (const nv9x_gsp_boot_args_t *)(uintptr_t)hw->gsp_boot_args_addr;
+    if (args->magic != NV9X_GSP_BOOT_ARGS_MAGIC || args->cmdq_addr == 0ULL ||
+        args->cmdq_num_pages == 0u) {
+        return;
+    }
+    cmdq_base = (const uint8_t *)(uintptr_t)args->cmdq_addr;
+
+    while (hw->gsp_cmdq_rx_tail != (new_head % args->cmdq_num_pages) &&
+           guard < args->cmdq_num_pages) {
+        uint32_t slot = hw->gsp_cmdq_rx_tail;
+        const uint8_t *page = cmdq_base + (slot * NV9X_GSP_MSGQ_PAGE_SIZE);
+        const nv9x_gsp_msgq_elem_t *elem = (const nv9x_gsp_msgq_elem_t *)page;
+        uint32_t payload_len;
+        uint32_t total_len;
+        uint32_t padded_len;
+
+        hw->gsp_cmdq_rx_tail = (slot + 1u) % args->cmdq_num_pages;
+        hw->gsp_queue_tail[0] = hw->gsp_cmdq_rx_tail;
+        guard += 1u;
+
+        if (elem->rpc.header_version != NV9X_GSP_RPC_HDR_VERSION ||
+            elem->rpc.signature != NV9X_GSP_RPC_SIGNATURE ||
+            elem->rpc.length < NV9X_GSP_RPC_MSG_HDR_SIZE) {
+            continue;
+        }
+        payload_len = elem->rpc.length - NV9X_GSP_RPC_MSG_HDR_SIZE;
+        if (payload_len > NV9X_GSP_RPC_MAX_CHUNK_DATA) {
+            continue;
+        }
+        total_len = (uint32_t)sizeof(nv9x_gsp_msgq_elem_t) + payload_len;
+        padded_len = (total_len + 3u) & ~3u;
+        if (mock_gsp_checksum(page, padded_len) != 0u) {
+            /* Invalid checksum: sum of all dwords including checksum must be 0. */
+            uint32_t sum = 0u;
+            uint32_t i;
+            for (i = 0u; i < padded_len / 4u; ++i) {
+                sum += mock_read_le32(page + (i * 4u));
+            }
+            if (sum != 0u) {
+                continue;
+            }
+        }
+
+        if (elem->rpc.function == NV9X_RPC_FN_CONTINUATION_RECORD) {
+            uint32_t off = elem->rpc.spare;
+            if (elem->rpc.sequence == hw->gsp_rpc_rx_seq &&
+                off <= (uint32_t)sizeof(hw->gsp_rpc_rx_buf) &&
+                payload_len <= ((uint32_t)sizeof(hw->gsp_rpc_rx_buf) - off)) {
+                memcpy(hw->gsp_rpc_rx_buf + off,
+                       page + sizeof(nv9x_gsp_msgq_elem_t), payload_len);
+                hw->gsp_rpc_rx_len = off + payload_len;
+                hw->gsp_rpc_rx_frames += 1u;
+                if (hw->gsp_rpc_rx_len >= hw->gsp_rpc_rx_expected) {
+                    mock_gsp_dispatch_rpc(hw);
+                }
+            }
+        } else {
+            hw->gsp_rpc_rx_fn = elem->rpc.function;
+            hw->gsp_rpc_rx_seq = elem->rpc.sequence;
+            hw->gsp_rpc_rx_frames = 1u;
+            hw->gsp_rpc_rx_expected = (elem->rpc.spare > payload_len)
+                                          ? elem->rpc.spare
+                                          : payload_len;
+            hw->gsp_rpc_rx_len = 0u;
+            if (payload_len <= (uint32_t)sizeof(hw->gsp_rpc_rx_buf)) {
+                if (payload_len > 0u) {
+                    memcpy(hw->gsp_rpc_rx_buf,
+                           page + sizeof(nv9x_gsp_msgq_elem_t), payload_len);
+                }
+                hw->gsp_rpc_rx_len = payload_len;
+            }
+            if (hw->gsp_rpc_rx_len >= hw->gsp_rpc_rx_expected) {
+                mock_gsp_dispatch_rpc(hw);
+            }
+        }
+    }
+}
+
+static void mock_gsp_maybe_unlock_wpr2(nv9x_mock_hw_t *hw)
+{
+    if (hw->gsp_unload_pending != 0u && hw->gsp_unload_stall == 0u &&
+        hw->clock_ms >= hw->gsp_unload_start_ms + hw->gsp_unload_delay_ms) {
+        hw->wpr2_lo_reg = 0u;
+        hw->wpr2_hi_reg = 0u;
+        hw->gsp_unload_pending = 0u;
+        hw->gsp_booted = 0u;
+        hw->wpr2_unlocked_seen = 1u;
+    }
+}
+
 static uint32_t mock_mmio_read32(void *ctx, void *bar0_lin, uint32_t offset)
 {
     nv9x_mock_hw_t *hw = (nv9x_mock_hw_t *)ctx;
@@ -443,6 +672,41 @@ static uint32_t mock_mmio_read32(void *ctx, void *bar0_lin, uint32_t offset)
             val = hw->pmc_boot_0;
         } else if (offset == NV9X_PMC_BOOT_42) {
             val = hw->pmc_boot_42;
+        } else if (offset >= NV9X_VBIOS_ROM_OFF &&
+                   offset < NV9X_VBIOS_ROM_OFF + (uint32_t)sizeof(hw->vbios_rom) &&
+                   (offset & 3u) == 0u) {
+            uint32_t rom_off = offset - NV9X_VBIOS_ROM_OFF;
+            val = (hw->vbios_present != 0u)
+                      ? mock_read_le32(&hw->vbios_rom[rom_off])
+                      : 0xFFFFFFFFu;
+        } else if (offset == NV9X_PGC6_USABLE_FB_SIZE_MB) {
+            val = (uint32_t)(hw->vram_bytes >> 20);
+        } else if (offset == NV9X_PGC6_AON_FRTS_WPR_SIZE) {
+            val = hw->frts_wpr_size_reg;
+        } else if (offset == NV9X_PGC6_AON_GFW_BOOT) {
+            val = NV9X_PGC6_AON_GFW_BOOT_DONE;
+        } else if (offset == NV9X_PFB_PRI_MMU_WPR2_ADDR_LO) {
+            mock_gsp_maybe_unlock_wpr2(hw);
+            val = hw->wpr2_lo_reg;
+        } else if (offset == NV9X_PFB_PRI_MMU_WPR2_ADDR_HI) {
+            mock_gsp_maybe_unlock_wpr2(hw);
+            val = hw->wpr2_hi_reg;
+        } else if (offset == NV9X_PGSP_QUEUE_HEAD(0)) {
+            val = hw->gsp_queue_head[0];
+        } else if (offset == NV9X_PGSP_QUEUE_TAIL(0)) {
+            val = hw->gsp_queue_tail[0];
+        } else if (offset == NV9X_PGSP_QUEUE_HEAD(1)) {
+            val = hw->gsp_queue_head[1];
+        } else if (offset == NV9X_PGSP_QUEUE_TAIL(1)) {
+            val = hw->gsp_queue_tail[1];
+        } else if (offset == NV9X_PGSP_FALCON_MAILBOX0) {
+            val = hw->gsp_mailbox0;
+        } else if (offset == NV9X_PGSP_FALCON_MAILBOX1) {
+            val = hw->gsp_mailbox1;
+        } else if (offset == NV9X_PSEC_FALCON_MAILBOX0) {
+            val = hw->sec2_mailbox0;
+        } else if (offset == NV9X_PSEC_FALCON_MAILBOX1) {
+            val = hw->sec2_mailbox1;
         }
     }
     mock_record_mmio(hw, offset, val, 0u);
@@ -455,9 +719,92 @@ static void mock_mmio_write32(void *ctx, void *bar0_lin,
     nv9x_mock_hw_t *hw = (nv9x_mock_hw_t *)ctx;
     (void)bar0_lin;
     hw->mmio_write_count += 1u;
+
+    if (offset >= NV9X_PSEC_FALCON_BASE && offset < NV9X_PSEC_FALCON_BASE + 0x10000u) {
+        hw->sec2_write_count += 1u;
+    }
+    if (offset >= NV9X_PGSP_FALCON_BASE && offset < NV9X_PGSP_FALCON_BASE + 0x1000u) {
+        hw->gsp_write_count += 1u;
+    }
+    if (offset == NV9X_PFB_PRI_MMU_WPR2_ADDR_LO ||
+        offset == NV9X_PFB_PRI_MMU_WPR2_ADDR_HI) {
+        hw->wpr2_write_count += 1u;
+    }
+    if (offset == NV9X_PGC6_AON_FRTS_WPR_SIZE) {
+        hw->frts_write_count += 1u;
+        hw->frts_wpr_size_reg = val;
+    }
+
     mock_record_mmio(hw, offset, val, 1u);
     if (hw->mmio_write_hook != NULL) {
-        (void)hw->mmio_write_hook(hw, offset, val);
+        if (hw->mmio_write_hook(hw, offset, val) != 0) {
+            return;
+        }
+    }
+    if (hw->gsp_mock_enabled == 0u) {
+        return;
+    }
+
+    if (offset == NV9X_PFB_PRI_MMU_WPR2_ADDR_LO) {
+        hw->wpr2_lo_reg = val;
+    } else if (offset == NV9X_PFB_PRI_MMU_WPR2_ADDR_HI) {
+        hw->wpr2_hi_reg = val;
+    } else if (offset == NV9X_PSEC_FALCON_MAILBOX0) {
+        hw->sec2_mailbox0 = val;
+    } else if (offset == NV9X_PSEC_FALCON_MAILBOX1) {
+        hw->sec2_mailbox1 = val;
+    } else if (offset == NV9X_PSEC_FALCON_OS) {
+        hw->sec2_os_reg = val;
+    } else if (offset == NV9X_PSEC_FALCON_CPUCTL) {
+        hw->sec2_cpuctl_reg = val;
+        if ((val & NV9X_PFALCON_CPUCTL_STARTCPU) != 0u) {
+            if (hw->sec2_mailbox0 == NV9X_BOOTER_UNLOAD_CMD) {
+                hw->gsp_unload_pending = 1u;
+                hw->gsp_unload_start_ms = hw->clock_ms;
+            } else if (hw->vbios_present != 0u && hw->vram_bytes > 0x10000000ULL) {
+                /* Carve 160 MB WPR2 at top of VRAM (e.g. RTX 3080 10 GB -> 0x276000000). */
+                uint64_t wpr_size = 0x0A000000ULL;
+                uint64_t wpr_hi = hw->vram_bytes;
+                uint64_t wpr_lo = (wpr_hi > NV9X_HIGH_VRAM_OFF + wpr_size)
+                                      ? (wpr_hi - wpr_size)
+                                      : NV9X_HIGH_VRAM_OFF;
+                hw->wpr2_lo_reg = NV9X_WPR2_ENCODE_ADDR(wpr_lo);
+                hw->wpr2_hi_reg = NV9X_WPR2_ENCODE_ADDR(wpr_hi);
+                hw->wpr2_unlocked_seen = 0u;
+            }
+        }
+    } else if (offset == NV9X_PGSP_FALCON_MAILBOX0) {
+        hw->gsp_mailbox0 = val;
+    } else if (offset == NV9X_PGSP_FALCON_MAILBOX1) {
+        hw->gsp_mailbox1 = val;
+    } else if (offset == NV9X_PGSP_FALCON_OS) {
+        hw->gsp_os_reg = val;
+    } else if (offset == NV9X_PGSP_FALCON_CPUCTL) {
+        hw->gsp_cpuctl_reg = val;
+        if ((val & NV9X_PFALCON_CPUCTL_STARTCPU) != 0u) {
+            const nv9x_gsp_boot_args_t *args;
+            hw->gsp_boot_args_addr = ((uint64_t)hw->gsp_mailbox1 << 32) |
+                                     (uint64_t)hw->gsp_mailbox0;
+            args = (const nv9x_gsp_boot_args_t *)(uintptr_t)hw->gsp_boot_args_addr;
+            if (args != NULL && args->magic == NV9X_GSP_BOOT_ARGS_MAGIC &&
+                args->radix3_lvl0_phys != 0ULL) {
+                hw->gsp_cmdq_rx_tail = 0u;
+                hw->gsp_msgq_tx_head = 0u;
+                hw->gsp_queue_head[0] = 0u;
+                hw->gsp_queue_tail[0] = 0u;
+                hw->gsp_queue_head[1] = 0u;
+                hw->gsp_queue_tail[1] = 0u;
+                hw->gsp_booted = 1u;
+                hw->gsp_init_done_sent = 1u;
+                mock_gsp_push_msgq_frame(hw, NV9X_RPC_EV_GSP_INIT_DONE,
+                                         0u, 0u, 0u, NULL, 0u);
+            }
+        }
+    } else if (offset == NV9X_PGSP_QUEUE_HEAD(0)) {
+        hw->gsp_queue_head[0] = val;
+        mock_gsp_drain_cmdq(hw, val);
+    } else if (offset == NV9X_PGSP_QUEUE_TAIL(1)) {
+        hw->gsp_queue_tail[1] = val;
     }
 }
 
@@ -593,6 +940,30 @@ int nv9x_mock_hw_add_pci_dev(nv9x_mock_hw_t *hw,
     return 0;
 }
 
+static uint64_t mock_virt_to_phys(void *ctx, const void *lin)
+{
+    (void)ctx;
+    return (uint64_t)(uintptr_t)lin;
+}
+
+static void mock_io_out8(void *ctx, uint16_t port, uint8_t val)
+{
+    nv9x_mock_hw_t *hw = (nv9x_mock_hw_t *)ctx;
+    hw->vga_io_writes += 1u;
+    if (port == 0x03C2u) {
+        hw->vga_misc_reg = val;
+        if (val == 0x67u) {
+            hw->vga_mode_03_restored = 1u;
+        }
+    } else if (port == 0x03D4u) {
+        hw->vga_crtc_idx = val;
+    } else if (port == 0x03C4u) {
+        hw->vga_seq_idx = val;
+    } else if (port == 0x03CEu) {
+        hw->vga_gc_idx = val;
+    }
+}
+
 void nv9x_mock_hw_init(nv9x_mock_hw_t *hw, uint16_t pci_dev_id,
                        uint64_t bar0, uint64_t bar1,
                        uint64_t bar1_size, uint64_t vram_bytes)
@@ -630,8 +1001,12 @@ void nv9x_mock_hw_init(nv9x_mock_hw_t *hw, uint16_t pci_dev_id,
     hw->ops.irq_unhook = mock_irq_unhook;
     hw->ops.real_vbios_int10 = mock_real_vbios_int10;
     hw->ops.config_load = mock_config_load;
+    hw->ops.virt_to_phys = mock_virt_to_phys;
+    hw->ops.io_out8 = mock_io_out8;
 
     hw->vram_bytes = vram_bytes;
+    hw->gsp_mock_enabled = 1u;
+    hw->gsp_tx_seq = 1u;
     desc = nv9x_lookup_pci_id(NV9X_PCI_VENDOR_NVIDIA, pci_dev_id);
     if (desc != NULL && desc->is_ada != 0u) {
         hw->pmc_boot_0 = 0x192000A1u;
@@ -737,4 +1112,64 @@ int nv9x_mock_hw_register_file(nv9x_mock_hw_t *hw, const char *path,
         }
     }
     return -ENOMEM;
+}
+
+void nv9x_mock_hw_install_vbios_fwsec(nv9x_mock_hw_t *hw,
+                                      uint32_t frts_size_4k)
+{
+    nv9x_fwsec_frts_hdr_t hdr;
+    uint32_t rom_len_512 = (uint32_t)(sizeof(hw->vbios_rom) / 512u);
+
+    if (hw == NULL) {
+        return;
+    }
+    memset(hw->vbios_rom, 0, sizeof(hw->vbios_rom));
+    /* Standard PCI Expansion ROM header (0x55, 0xAA) + PCIR offset at 0x18. */
+    hw->vbios_rom[0] = 0x55u;
+    hw->vbios_rom[1] = 0xAAu;
+    hw->vbios_rom[2] = (uint8_t)rom_len_512;
+    hw->vbios_rom[0x18] = 0x40u;
+    hw->vbios_rom[0x19] = 0x00u;
+
+    /* PCIR structure at offset 0x40. */
+    mock_write_le32(&hw->vbios_rom[0x40], NV9X_PCIR_SIGNATURE);
+    hw->vbios_rom[0x44] = 0xDEu; /* Vendor ID 0x10DE LE */
+    hw->vbios_rom[0x45] = 0x10u;
+    hw->vbios_rom[0x50] = (uint8_t)(rom_len_512 & 0xFFu);
+    hw->vbios_rom[0x51] = (uint8_t)((rom_len_512 >> 8) & 0xFFu);
+    hw->vbios_rom[0x55] = 0x80u; /* Last image indicator */
+
+    /* FWSEC-FRTS descriptor at offset 0x100 with dummy IMEM/DMEM in ROM bounds. */
+    memset(&hdr, 0, sizeof(hdr));
+    hdr.magic = NV9X_FWSEC_FRTS_MAGIC;
+    hdr.version = 1u;
+    hdr.imem_off = 0x200u;
+    hdr.imem_size = 0x400u;
+    hdr.dmem_off = 0x600u;
+    hdr.dmem_size = 0x200u;
+    hdr.frts_size_4k = (frts_size_4k != 0u) ? frts_size_4k : NV9X_FRTS_DEFAULT_SIZE_4K;
+    hdr.checksum = 0u;
+    hdr.checksum = mock_gsp_checksum((const uint8_t *)&hdr, (uint32_t)sizeof(hdr));
+    memcpy(&hw->vbios_rom[0x100], &hdr, sizeof(hdr));
+
+    hw->vbios_present = 1u;
+}
+
+void nv9x_mock_hw_clear_vbios(nv9x_mock_hw_t *hw)
+{
+    if (hw == NULL) {
+        return;
+    }
+    memset(hw->vbios_rom, 0, sizeof(hw->vbios_rom));
+    hw->vbios_present = 0u;
+}
+
+void nv9x_mock_hw_set_unload_behavior(nv9x_mock_hw_t *hw,
+                                      uint64_t delay_ms, uint8_t stall)
+{
+    if (hw == NULL) {
+        return;
+    }
+    hw->gsp_unload_delay_ms = delay_ms;
+    hw->gsp_unload_stall = stall;
 }

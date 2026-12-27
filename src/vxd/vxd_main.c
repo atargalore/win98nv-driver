@@ -60,10 +60,63 @@ int nv9x_vxd_init_to_stage(nv9x_device_t *dev, uint32_t max_stage)
         return 0;
     }
 
-    /* Stages 3..7 (FW_LOAD, FWSEC, GSP_BOOT, DISPLAY, FULL) wired by Tasks 4-7. */
+    /* Stage 3: 4 KB PAGEFIXED radix3 GSP firmware load & validation. */
+    if (dev->init_stage < NV9X_STAGE_FW_LOAD) {
+        rc = nv9x_gsp_stage_fw(dev, NV9X_GSP_DEFAULT_FW_PATH);
+        if (rc != 0) {
+            return rc;
+        }
+        dev->init_stage = NV9X_STAGE_FW_LOAD;
+    }
+    if (max_stage <= NV9X_STAGE_FW_LOAD) {
+        nv9x_gsp_release_staging(dev);
+        (void)nv9x_log_write(dev, "INIT", "BringupStage=3 halt after FW_LOAD");
+        return 0;
+    }
+
+    /* Stage 4: VBIOS FWSEC-FRTS validation and WPR2 carveout. */
+    if (dev->init_stage < NV9X_STAGE_FWSEC) {
+        uint64_t wpr2_lo = 0ULL;
+        uint64_t wpr2_hi = 0ULL;
+        rc = nv9x_fwsec_carve_wpr2(dev, &wpr2_lo, &wpr2_hi);
+        if (rc != 0) {
+            nv9x_gsp_release_staging(dev);
+            return rc;
+        }
+        dev->init_stage = NV9X_STAGE_FWSEC;
+    }
+    if (max_stage <= NV9X_STAGE_FWSEC) {
+        nv9x_gsp_release_staging(dev);
+        (void)nv9x_log_write(dev, "INIT", "BringupStage=4 halt after FWSEC");
+        return 0;
+    }
+
+    /* Stage 5: GSP-RM r570 boot, GSP_INIT_DONE handshake, staging free & MM init. */
+    if (dev->init_stage < NV9X_STAGE_GSP_BOOT) {
+        rc = nv9x_gsp_start_and_handshake(dev);
+        if (rc != 0) {
+            nv9x_gsp_release_staging(dev);
+            return rc;
+        }
+        dev->init_stage = NV9X_STAGE_GSP_BOOT;
+    }
+    if (max_stage <= NV9X_STAGE_GSP_BOOT) {
+        (void)nv9x_log_write(dev, "INIT", "BringupStage=5 halt after GSP_BOOT");
+        return 0;
+    }
+
+    /* Stages 6..7 (DISPLAY, FULL) wired by Tasks 5-7. */
     (void)nv9x_log_write(dev, "INIT",
-                         "stages > 2 not wired yet (requested=%u)", max_stage);
+                         "stages > 5 not wired yet (requested=%u)", max_stage);
     return 0;
+}
+
+int nv9x_vxd_system_exit(nv9x_device_t *dev)
+{
+    if (dev == NULL) {
+        return -EINVAL;
+    }
+    return nv9x_gsp_warm_unload(dev, NV9X_WARM_UNLOAD_TIMEOUT_MS);
 }
 
 static int nv9x_ioctl_get_caps(const nv9x_device_t *dev,
@@ -263,6 +316,102 @@ static int nv9x_ioctl_blit_2d(nv9x_device_t *dev, uint32_t pid,
     return nv9x_blit_2d(dev, pid, &req);
 }
 
+static int nv9x_ioctl_chan_create(nv9x_device_t *dev, uint32_t pid,
+                                  const void *in_buf, uint32_t in_len,
+                                  void *out_buf, uint32_t out_len,
+                                  uint32_t *bytes_ret)
+{
+    nv9x_chan_create_req_t req;
+    int rc;
+
+    if (in_buf == NULL || in_len < (uint32_t)sizeof(req) ||
+        out_buf == NULL || out_len < (uint32_t)sizeof(req)) {
+        return -EINVAL;
+    }
+    memcpy(&req, in_buf, sizeof(req));
+    req.chan_handle = 0u;
+    req.notifier_gpu_va = 0ULL;
+
+    rc = nv9x_chan_create(dev, pid, req.cls_3d, &req.chan_handle);
+    if (rc != 0) {
+        return rc;
+    }
+    if (dev->gsp != NULL) {
+        uint32_t slot = (req.chan_handle & 0x00FFu) - 1u;
+        if (slot < NV9X_MAX_CHANNELS &&
+            dev->gsp->channels[slot].handle == req.chan_handle) {
+            req.notifier_gpu_va = dev->gsp->channels[slot].notifier_gpu_va;
+            req.cls_3d = dev->gsp->channels[slot].cls_3d;
+        }
+    }
+    memcpy(out_buf, &req, sizeof(req));
+    if (bytes_ret != NULL) {
+        *bytes_ret = (uint32_t)sizeof(req);
+    }
+    return 0;
+}
+
+static int nv9x_ioctl_chan_destroy(nv9x_device_t *dev, uint32_t pid,
+                                   const void *in_buf, uint32_t in_len)
+{
+    uint32_t chan_handle = 0u;
+
+    if (in_buf == NULL || in_len < (uint32_t)sizeof(chan_handle)) {
+        return -EINVAL;
+    }
+    memcpy(&chan_handle, in_buf, sizeof(chan_handle));
+    return nv9x_chan_destroy(dev, pid, chan_handle);
+}
+
+static int nv9x_ioctl_chan_submit(nv9x_device_t *dev, uint32_t pid,
+                                  const void *in_buf, uint32_t in_len,
+                                  void *out_buf, uint32_t out_len,
+                                  uint32_t *bytes_ret)
+{
+    nv9x_chan_submit_req_t req;
+    uint64_t fence = 0ULL;
+    int rc;
+
+    if (in_buf == NULL || in_len < (uint32_t)sizeof(req)) {
+        return -EINVAL;
+    }
+    memcpy(&req, in_buf, sizeof(req));
+    rc = nv9x_chan_submit(dev, pid, &req, &fence);
+    if (rc != 0) {
+        return rc;
+    }
+    req.fence_out = fence;
+    if (out_buf != NULL && out_len >= (uint32_t)sizeof(req)) {
+        memcpy(out_buf, &req, sizeof(req));
+        if (bytes_ret != NULL) {
+            *bytes_ret = (uint32_t)sizeof(req);
+        }
+    }
+    return 0;
+}
+
+static int nv9x_ioctl_chan_fence(nv9x_device_t *dev, uint32_t pid, int is_wait,
+                                 const void *in_buf, uint32_t in_len,
+                                 void *out_buf, uint32_t out_len,
+                                 uint32_t *bytes_ret)
+{
+    nv9x_fence_req_t req;
+    int rc;
+
+    if (in_buf == NULL || in_len < (uint32_t)sizeof(req) ||
+        out_buf == NULL || out_len < (uint32_t)sizeof(req)) {
+        return -EINVAL;
+    }
+    memcpy(&req, in_buf, sizeof(req));
+    rc = is_wait ? nv9x_chan_wait_fence(dev, pid, &req)
+                 : nv9x_chan_query_fence(dev, pid, &req);
+    memcpy(out_buf, &req, sizeof(req));
+    if (bytes_ret != NULL) {
+        *bytes_ret = (uint32_t)sizeof(req);
+    }
+    return rc;
+}
+
 int nv9x_vxd_ioctl(nv9x_device_t *dev, uint32_t pid, uint32_t code,
                    const void *in_buf, uint32_t in_len,
                    void *out_buf, uint32_t out_len, uint32_t *bytes_ret)
@@ -292,6 +441,20 @@ int nv9x_vxd_ioctl(nv9x_device_t *dev, uint32_t pid, uint32_t code,
     case NV9X_IOCTL_BO_DMA_COPY:
         return nv9x_ioctl_bo_dma_copy(dev, pid, in_buf, in_len,
                                       out_buf, out_len, bytes_ret);
+    case NV9X_IOCTL_CHAN_CREATE:
+        return nv9x_ioctl_chan_create(dev, pid, in_buf, in_len,
+                                      out_buf, out_len, bytes_ret);
+    case NV9X_IOCTL_CHAN_DESTROY:
+        return nv9x_ioctl_chan_destroy(dev, pid, in_buf, in_len);
+    case NV9X_IOCTL_CHAN_SUBMIT:
+        return nv9x_ioctl_chan_submit(dev, pid, in_buf, in_len,
+                                      out_buf, out_len, bytes_ret);
+    case NV9X_IOCTL_CHAN_WAIT_FENCE:
+        return nv9x_ioctl_chan_fence(dev, pid, 1, in_buf, in_len,
+                                     out_buf, out_len, bytes_ret);
+    case NV9X_IOCTL_CHAN_QUERY_FENCE:
+        return nv9x_ioctl_chan_fence(dev, pid, 0, in_buf, in_len,
+                                     out_buf, out_len, bytes_ret);
     case NV9X_IOCTL_BLIT_2D:
         return nv9x_ioctl_blit_2d(dev, pid, in_buf, in_len);
     default:

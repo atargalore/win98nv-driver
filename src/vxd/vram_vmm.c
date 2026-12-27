@@ -1211,8 +1211,14 @@ uint32_t nv9x_pid_cleanup(nv9x_device_t *dev, uint32_t pid)
     uint32_t slot;
     uint32_t reclaimed = 0u;
 
-    if (dev == NULL || dev->mm == NULL) {
+    if (dev == NULL) {
         return 0u;
+    }
+    /* Reclaim PID-owned channels first (also releases each channel's notifier BO). */
+    reclaimed += nv9x_chan_pid_cleanup(dev, pid);
+
+    if (dev->mm == NULL) {
+        return reclaimed;
     }
     mm = dev->mm;
     for (slot = 0u; slot < NV9X_MM_MAX_BOS; ++slot) {

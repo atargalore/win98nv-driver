@@ -167,6 +167,62 @@ struct nv9x_mock_hw {
     uint32_t               vdd_register_calls;
     uint32_t               irq_hook_calls;
     uint32_t               real_vbios_calls;
+
+    /* Task 4: VBIOS FWSEC-FRTS, SEC2/GSP/WPR2, cmdq/msgq, warm unload & VGA IO */
+    uint8_t                vbios_rom[4096];
+    uint8_t                vbios_present;
+    uint8_t                gsp_mock_enabled;
+    uint8_t                gsp_booted;
+    uint8_t                gsp_unload_pending;
+    uint8_t                gsp_unload_stall;
+    uint8_t                wpr2_unlocked_seen;
+    uint8_t                vga_misc_reg;
+    uint8_t                vga_mode_03_restored;
+
+    uint32_t               wpr2_lo_reg;
+    uint32_t               wpr2_hi_reg;
+    uint32_t               frts_wpr_size_reg;
+    uint32_t               gsp_mailbox0;
+    uint32_t               gsp_mailbox1;
+    uint32_t               gsp_os_reg;
+    uint32_t               gsp_cpuctl_reg;
+    uint32_t               gsp_queue_head[2];
+    uint32_t               gsp_queue_tail[2];
+    uint32_t               sec2_mailbox0;
+    uint32_t               sec2_mailbox1;
+    uint32_t               sec2_os_reg;
+    uint32_t               sec2_cpuctl_reg;
+
+    uint32_t               sec2_write_count;
+    uint32_t               gsp_write_count;
+    uint32_t               wpr2_write_count;
+    uint32_t               frts_write_count;
+
+    uint64_t               gsp_unload_delay_ms;
+    uint64_t               gsp_unload_start_ms;
+    uint64_t               gsp_boot_args_addr;
+    uint32_t               gsp_cmdq_rx_tail;
+    uint32_t               gsp_msgq_tx_head;
+    uint32_t               gsp_tx_seq;
+    uint32_t               gsp_init_done_sent;
+
+    uint32_t               gsp_rpc_rx_count;
+    uint32_t               gsp_rpc_rx_fn;
+    uint32_t               gsp_rpc_rx_seq;
+    uint32_t               gsp_rpc_rx_expected;
+    uint32_t               gsp_rpc_rx_len;
+    uint32_t               gsp_rpc_rx_frames;
+    uint32_t               gsp_rpc_echo_fn;
+    uint32_t               gsp_rpc_rsp_len;
+    uint8_t                gsp_rpc_rx_buf[16384];
+    uint8_t                gsp_rpc_rsp_buf[16384];
+    uint8_t                gsp_msgq_work[NV9X_GSP_MSGQ_PAGE_SIZE];
+
+    uint32_t               vga_io_writes;
+    uint8_t                vga_crtc_idx;
+    uint8_t                vga_seq_idx;
+    uint8_t                vga_gc_idx;
+    uint8_t                vga_pad;
 };
 
 void     nv9x_mock_hw_init(nv9x_mock_hw_t *hw, uint16_t pci_dev_id,
@@ -186,6 +242,12 @@ uint32_t nv9x_mock_hw_query_mem_type(const nv9x_mock_hw_t *hw,
 
 int      nv9x_mock_hw_register_file(nv9x_mock_hw_t *hw, const char *path,
                                     const uint8_t *data, uint64_t size);
+
+void     nv9x_mock_hw_install_vbios_fwsec(nv9x_mock_hw_t *hw,
+                                          uint32_t frts_size_4k);
+void     nv9x_mock_hw_clear_vbios(nv9x_mock_hw_t *hw);
+void     nv9x_mock_hw_set_unload_behavior(nv9x_mock_hw_t *hw,
+                                          uint64_t delay_ms, uint8_t stall);
 
 #ifdef __cplusplus
 }

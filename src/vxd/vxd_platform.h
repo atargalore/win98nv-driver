@@ -28,6 +28,9 @@ extern "C" {
 #ifndef ENOMEM
 #define ENOMEM      12
 #endif
+#ifndef EBUSY
+#define EBUSY       16
+#endif
 #ifndef ENODEV
 #define ENODEV      19
 #endif
@@ -42,6 +45,9 @@ extern "C" {
 #endif
 #ifndef ENOSYS
 #define ENOSYS      38
+#endif
+#ifndef EBADMSG
+#define EBADMSG     74
 #endif
 #ifndef ETIMEDOUT
 #define ETIMEDOUT   110
@@ -191,6 +197,12 @@ typedef struct nv9x_vxd_ops {
 
     /* Optional HKLM\Software\NV9X configuration reload hook. */
     int      (*config_load)(void *ctx, nv9x_config_t *cfg);
+
+    /* Optional linear-to-physical translation for GSP cmdq/msgq rings. */
+    uint64_t (*virt_to_phys)(void *ctx, const void *lin);
+
+    /* Optional x86 port I/O output for legacy VGA mode 03h register restore. */
+    void     (*io_out8)(void *ctx, uint16_t port, uint8_t val);
 } nv9x_vxd_ops_t;
 
 /* ------------------------------------------------------------------ */
@@ -395,6 +407,271 @@ typedef struct nv9x_mm {
     uint32_t          last_cmd_dwords;
 } nv9x_mm_t;
 
+/* ------------------------------------------------------------------ */
+/* Task 4: 4 KB PAGEFIXED radix3, FWSEC-FRTS, GSP-RM r570 & Channels  */
+/* ------------------------------------------------------------------ */
+
+#define NV9X_GSP_DEFAULT_FW_PATH        "C:\\WINDOWS\\SYSTEM\\GSPGA10X.BIN"
+
+/*
+ * Verified BAR0 MMIO register offsets from MIT NVIDIA/open-gpu-kernel-modules
+ * release 570.144 (ga102/dev_gsp.h, dev_sec_pri.h, dev_falcon_v4.h,
+ * dev_gc6_island.h, dev_gc6_island_addendum.h, tu102/dev_fb.h).
+ */
+#define NV9X_VBIOS_ROM_OFF              0x00300000u
+#define NV9X_VBIOS_ROM_MAX_SIZE         0x00100000u /* 1 MB BAR0 expansion ROM */
+
+#define NV9X_PFB_PRI_MMU_WPR2_ADDR_LO   0x001FA824u
+#define NV9X_PFB_PRI_MMU_WPR2_ADDR_HI   0x001FA828u
+
+#define NV9X_PGSP_FALCON_BASE           0x00110000u
+#define NV9X_PGSP_FALCON_MAILBOX0       0x00110040u
+#define NV9X_PGSP_FALCON_MAILBOX1       0x00110044u
+#define NV9X_PGSP_FALCON_OS             0x00110080u
+#define NV9X_PGSP_FALCON_CPUCTL         0x00110100u
+#define NV9X_PGSP_QUEUE_HEAD(i)         (0x00110C00u + ((uint32_t)(i) * 8u))
+#define NV9X_PGSP_QUEUE_TAIL(i)         (0x00110C04u + ((uint32_t)(i) * 8u))
+
+#define NV9X_PSEC_FALCON_BASE           0x00840000u
+#define NV9X_PSEC_FALCON_MAILBOX0       0x00840040u
+#define NV9X_PSEC_FALCON_MAILBOX1       0x00840044u
+#define NV9X_PSEC_FALCON_OS             0x00840080u
+#define NV9X_PSEC_FALCON_CPUCTL         0x00840100u
+#define NV9X_PSEC_FALCON_ENGINE         0x008403C0u
+
+#define NV9X_PFALCON_CPUCTL_STARTCPU    (1u << 1)
+#define NV9X_PFALCON_ENGINE_RESET       (1u << 0)
+
+#define NV9X_PGC6_BSI_SECURE_SCRATCH_14 0x001180F8u
+#define NV9X_PGC6_BSI_BOOT_STAGE_3_DONE (1u << 26)
+#define NV9X_PGC6_AON_FRTS_WPR_SIZE     0x00118214u /* SECURE_SCRATCH_GROUP_03(0) */
+#define NV9X_PGC6_AON_GFW_BOOT          0x00118234u /* SECURE_SCRATCH_GROUP_05(0) */
+#define NV9X_PGC6_AON_GFW_BOOT_DONE     0x000000FFu
+#define NV9X_PGC6_USABLE_FB_SIZE_MB     0x001183A4u /* SECURE_SCRATCH_GROUP_42 */
+
+#define NV9X_FRTS_DEFAULT_SIZE_4K       0x00000100u /* 1 MB in 4 KB units */
+#define NV9X_FWSEC_FRTS_MAGIC           0x53545246u /* 'FRTS' LE */
+#define NV9X_PCIR_SIGNATURE             0x52494350u /* 'PCIR' LE */
+#define NV9X_BOOTER_UNLOAD_CMD          0x554E4C44u /* 'UNLD' LE */
+#define NV9X_FW_DIGEST_MAGIC            0x31474953u /* 'SIG1' LE */
+#define NV9X_GSP_BOOT_ARGS_MAGIC        0x52414247u /* 'GBAR' LE */
+
+/* Helper encoding/decoding for 4 KB-aligned 40-bit WPR2 addresses in bits 31:4. */
+#define NV9X_WPR2_ENCODE_ADDR(addr) \
+    ((uint32_t)((((uint64_t)(addr)) >> 12) << 4) & 0xFFFFFFF0u)
+#define NV9X_WPR2_DECODE_ADDR(reg) \
+    (((uint64_t)(((uint32_t)(reg)) >> 4)) << 12)
+
+/*
+ * Verified GSP-RM r570 RPC protocol constants & function IDs from
+ * MIT NVIDIA/open-gpu-kernel-modules 570.144
+ * (rpc_headers.h, rpc_global_enums.h, message_queue_priv.h).
+ */
+#define NV9X_GSP_RPC_HDR_VERSION        0x03000000u
+#define NV9X_GSP_RPC_SIGNATURE          0x43505256u /* 'VRPC' LE */
+
+#define NV9X_RPC_FN_FREE                    10u
+#define NV9X_RPC_FN_UNLOADING_GUEST_DRIVER  47u
+#define NV9X_RPC_FN_GET_GSP_STATIC_INFO     65u
+#define NV9X_RPC_FN_CONTINUATION_RECORD     71u
+#define NV9X_RPC_FN_GSP_SET_SYSTEM_INFO     72u
+#define NV9X_RPC_FN_SET_REGISTRY            73u
+#define NV9X_RPC_FN_GSP_RM_CONTROL          76u
+#define NV9X_RPC_FN_GSP_RM_ALLOC            103u
+#define NV9X_RPC_EV_GSP_INIT_DONE           0x1001u
+#define NV9X_RPC_EV_GSP_POST_NOCAT_RECORD   0x1020u
+
+#define NV9X_GSP_MSGQ_PAGE_SIZE         4096u
+#define NV9X_GSP_MSGQ_NUM_PAGES         16u     /* 64 KB cmdq + 64 KB msgq */
+#define NV9X_GSP_RPC_ELEM_HDR_SIZE      48u     /* GSP_MSG_QUEUE_ELEMENT aligned header */
+#define NV9X_GSP_RPC_MSG_HDR_SIZE       32u     /* rpc_message_header_v */
+#define NV9X_GSP_RPC_MAX_CHUNK_DATA     (NV9X_GSP_MSGQ_PAGE_SIZE - NV9X_GSP_RPC_ELEM_HDR_SIZE - NV9X_GSP_RPC_MSG_HDR_SIZE) /* 4016 bytes */
+#define NV9X_GSP_RPC_DEFAULT_TIMEOUT_MS 5000u
+#define NV9X_MAX_CHANNELS               32u
+#define NV9X_RADIX3_ENTRIES_PER_PAGE    512u    /* 4096 / sizeof(uint64_t) */
+#define NV9X_RADIX3_TRACK_CAP           254u    /* (4096 - 24) / 16 */
+
+#pragma pack(push, 1)
+
+/* Optional integrity section ".fwdigest" verified strictly when present. */
+typedef struct nv9x_fw_digest {
+    uint32_t magic;         /* NV9X_FW_DIGEST_MAGIC ('SIG1') */
+    uint32_t version;       /* 1 */
+    uint32_t fwimage_crc32;
+    uint32_t fwsig_crc32;
+    uint32_t fwver_crc32;
+    uint32_t reserved[3];
+} nv9x_fw_digest_t;
+
+/* VBIOS expansion ROM FWSEC-FRTS descriptor layout parsed before SEC2 launch. */
+typedef struct nv9x_fwsec_frts_hdr {
+    uint32_t magic;         /* NV9X_FWSEC_FRTS_MAGIC ('FRTS') */
+    uint32_t version;       /* >= 1 */
+    uint32_t imem_off;
+    uint32_t imem_size;
+    uint32_t dmem_off;
+    uint32_t dmem_size;
+    uint32_t frts_size_4k;  /* e.g. 0x100 = 1 MB */
+    uint32_t checksum;      /* 32-bit additive sum of header dwords == 0 */
+} nv9x_fwsec_frts_hdr_t;
+
+/* Wire-format RPC header matching rpc_message_header_v (32 bytes). */
+typedef struct nv9x_rpc_msg_hdr {
+    uint32_t header_version;
+    uint32_t signature;
+    uint32_t length;        /* sizeof(nv9x_rpc_msg_hdr_t) + chunk payload bytes */
+    uint32_t function;
+    uint32_t rpc_result;
+    uint32_t rpc_result_private;
+    uint32_t sequence;
+    uint32_t spare;         /* total length on chunk 0 if chunked, or offset on continuation */
+} nv9x_rpc_msg_hdr_t;
+
+/* Wire-format queue element matching GSP_MSG_QUEUE_ELEMENT (48-byte prefix). */
+typedef struct nv9x_gsp_msgq_elem {
+    uint8_t            auth_tag[16];
+    uint8_t            aad[16];
+    uint32_t           checksum;   /* makes 32-bit dword sum of element == 0 */
+    uint32_t           seq_num;
+    uint32_t           elem_count;
+    uint32_t           pad_align;  /* aligns rpc to 8 bytes */
+    nv9x_rpc_msg_hdr_t rpc;
+} nv9x_gsp_msgq_elem_t;
+
+/* Payload for GET_GSP_STATIC_INFO (function 65). */
+typedef struct nv9x_gsp_static_info {
+    uint64_t fb_length;
+    uint64_t wpr2_lo;
+    uint64_t wpr2_hi;
+    uint32_t pmc_boot_0;
+    uint32_t branch_major;
+    uint32_t gpc_count;
+    uint32_t tpc_count;
+    uint32_t active_head_mask;
+    uint32_t reserved;
+} nv9x_gsp_static_info_t;
+
+/* Payload for GSP_SET_SYSTEM_INFO (function 72). */
+typedef struct nv9x_gsp_sys_info {
+    uint64_t bar0_phys;
+    uint64_t bar1_phys;
+    uint32_t bar1_size;
+    uint32_t pci_dev_id;
+    uint32_t branch_major;
+    uint32_t warm_unload_enabled;
+} nv9x_gsp_sys_info_t;
+
+/* Payload for GSP_RM_ALLOC (function 103) channel create request. */
+typedef struct nv9x_gsp_rm_alloc_req {
+    uint32_t client_handle;
+    uint32_t parent_handle;
+    uint32_t object_handle;
+    uint32_t hclass;
+    uint32_t cls_3d;
+    uint32_t pid;
+    uint64_t notifier_gpu_va;
+} nv9x_gsp_rm_alloc_req_t;
+
+/* Payload for FREE (function 10). */
+typedef struct nv9x_gsp_rm_free_req {
+    uint32_t client_handle;
+    uint32_t object_handle;
+} nv9x_gsp_rm_free_req_t;
+
+/* Boot arguments struct passed to GSP Falcon MAILBOX0/MAILBOX1. */
+typedef struct nv9x_gsp_boot_args {
+    uint32_t magic;         /* NV9X_GSP_BOOT_ARGS_MAGIC ('GBAR') */
+    uint32_t branch_major;  /* 570 */
+    uint64_t radix3_lvl0_phys;
+    uint64_t fw_size;
+    uint64_t wpr2_lo;
+    uint64_t wpr2_hi;
+    uint64_t cmdq_addr;
+    uint64_t msgq_addr;
+    uint32_t cmdq_num_pages;
+    uint32_t msgq_num_pages;
+} nv9x_gsp_boot_args_t;
+
+#pragma pack(pop)
+
+NV9X_STATIC_ASSERT(sizeof(nv9x_rpc_msg_hdr_t) == 32u, "nv9x_rpc_msg_hdr_t must be 32 bytes");
+NV9X_STATIC_ASSERT(sizeof(nv9x_gsp_msgq_elem_t) == 80u, "nv9x_gsp_msgq_elem_t must be 80 bytes");
+NV9X_STATIC_ASSERT(sizeof(nv9x_fw_digest_t) == 32u, "nv9x_fw_digest_t must be 32 bytes");
+NV9X_STATIC_ASSERT(sizeof(nv9x_fwsec_frts_hdr_t) == 32u, "nv9x_fwsec_frts_hdr_t must be 32 bytes");
+
+/* 2-level radix3 descriptor (lvl0 -> lvl1 -> lvl2 -> 4 KB data pages). */
+typedef struct nv9x_radix3 {
+    void    *lvl0_lin;
+    uint64_t lvl0_phys;
+    void    *lvl1_first_lin;
+    uint64_t lvl1_first_phys;
+    void    *lvl2_first_lin;
+    uint64_t lvl2_first_phys;
+    void    *tracker_head_lin;
+    uint64_t tracker_head_phys;
+    void    *tracker_cur_lin;
+    uint64_t fw_size;
+    uint32_t data_pages;
+    uint32_t lvl2_pages;
+    uint32_t lvl1_pages;
+    uint32_t tracker_pages;
+    uint32_t total_pages_allocated;
+    uint32_t fw_version_major;
+    uint32_t fw_version_minor;
+    uint32_t fw_version_patch;
+    uint32_t fwimage_offset;
+    uint32_t fwimage_size;
+    uint32_t sig_offset;
+    uint32_t sig_size;
+    uint32_t bootloader_offset;
+    uint32_t bootloader_size;
+    uint32_t digest_verified;
+    uint32_t valid;
+} nv9x_radix3_t;
+
+typedef struct nv9x_channel {
+    uint64_t notifier_gpu_va;
+    uint64_t last_fence;
+    uint64_t completed_fence;
+    uint32_t handle;
+    uint32_t pid;
+    uint32_t cls_3d;
+    uint32_t notifier_bo_handle;
+    uint32_t submitted_dwords;
+    uint32_t last_cmd_dwords;
+    uint8_t  in_use;
+    uint8_t  pad[7];
+} nv9x_channel_t;
+
+typedef struct nv9x_gsp_state {
+    void                  *owner;
+    nv9x_radix3_t          radix3;
+    nv9x_gsp_boot_args_t   boot_args;
+    nv9x_gsp_static_info_t static_info;
+    uint64_t               wpr2_lo;
+    uint64_t               wpr2_hi;
+    uint32_t               cmdq_head;
+    uint32_t               msgq_tail;
+    uint32_t               tx_seq;
+    uint32_t               rpc_seq;
+    uint32_t               next_chan_gen;
+    uint32_t               fault_count;
+    uint32_t               last_xid;
+    uint32_t               staging_freed_on_init;
+    uint8_t                wpr2_unlocked;
+    uint8_t                vga_text03_restored;
+    uint8_t                pad0[2];
+
+    /* Coherent steady-state cmdq/msgq rings (~128 KB total, << 8 MB budget). */
+    uint8_t                cmdq[NV9X_GSP_MSGQ_NUM_PAGES][NV9X_GSP_MSGQ_PAGE_SIZE];
+    uint8_t                msgq[NV9X_GSP_MSGQ_NUM_PAGES][NV9X_GSP_MSGQ_PAGE_SIZE];
+    uint8_t                rpc_work_elem[NV9X_GSP_MSGQ_PAGE_SIZE];
+
+    nv9x_channel_t         channels[NV9X_MAX_CHANNELS];
+    uint32_t               live_channel_count;
+    uint32_t               pad1;
+} nv9x_gsp_state_t;
+
 /*
  * Central Ring-0 device instance.
  * Subsystem pointers (mm, gsp, disp, dos, vbe) keep private state off the
@@ -451,7 +728,7 @@ typedef struct nv9x_device {
 
     /* Subsystem state hooks attached by Tasks 3-7 */
     nv9x_mm_t             *mm;    /* Task 3: vram_vmm.c */
-    void                  *gsp;   /* Task 4: gsp_boot_rpc.c */
+    nv9x_gsp_state_t      *gsp;   /* Task 4: gsp_boot_rpc.c */
     void                  *disp;  /* Task 5: nvdisplay.c */
     void                  *dos;   /* Task 6: dos_3d_blit.c / minivdd_vga.c */
     void                  *vbe;   /* Task 7: vbe30.c */
@@ -462,6 +739,7 @@ int      nv9x_log_write(nv9x_device_t *dev, const char *stage, const char *fmt, 
 int      nv9x_pci_claim_and_map(nv9x_device_t *dev);
 int      nv9x_pat_enable_wc(nv9x_device_t *dev);
 int      nv9x_vxd_init_to_stage(nv9x_device_t *dev, uint32_t max_stage);
+int      nv9x_vxd_system_exit(nv9x_device_t *dev);
 int      nv9x_vxd_ioctl(nv9x_device_t *dev, uint32_t pid, uint32_t code,
                         const void *in_buf, uint32_t in_len,
                         void *out_buf, uint32_t out_len, uint32_t *bytes_ret);
@@ -484,6 +762,30 @@ int      nv9x_bo_dma_copy(nv9x_device_t *dev, uint32_t pid,
 int      nv9x_blit_2d(nv9x_device_t *dev, uint32_t pid,
                       const nv9x_blit2d_req_t *req);
 uint32_t nv9x_pid_cleanup(nv9x_device_t *dev, uint32_t pid);
+
+/* Task 4: 4 KB PAGEFIXED radix3 loader, FWSEC-FRTS, GSP-RM r570 RPC, channels, warm unload. */
+int      nv9x_radix3_build_from_file(nv9x_device_t *dev, const char *path,
+                                     uint32_t expected_branch, nv9x_radix3_t *out);
+void     nv9x_radix3_free(nv9x_device_t *dev, nv9x_radix3_t *r);
+int      nv9x_fwsec_carve_wpr2(nv9x_device_t *dev, uint64_t *out_wpr2_lo,
+                               uint64_t *out_wpr2_hi);
+int      nv9x_gsp_stage_fw(nv9x_device_t *dev, const char *fw_path);
+void     nv9x_gsp_release_staging(nv9x_device_t *dev);
+int      nv9x_gsp_start_and_handshake(nv9x_device_t *dev);
+int      nv9x_gsp_boot_r570(nv9x_device_t *dev, const char *fw_path);
+int      nv9x_gsp_rpc_call(nv9x_device_t *dev, uint32_t fn,
+                           const void *req, uint32_t req_len,
+                           void *rsp, uint32_t *rsp_len);
+int      nv9x_chan_create(nv9x_device_t *dev, uint32_t pid, uint32_t cls_3d,
+                          uint32_t *out_chan_handle);
+int      nv9x_chan_destroy(nv9x_device_t *dev, uint32_t pid, uint32_t chan_handle);
+int      nv9x_chan_submit(nv9x_device_t *dev, uint32_t pid,
+                          const nv9x_chan_submit_req_t *req, uint64_t *out_fence);
+int      nv9x_chan_wait_fence(nv9x_device_t *dev, uint32_t pid, nv9x_fence_req_t *req);
+int      nv9x_chan_query_fence(const nv9x_device_t *dev, uint32_t pid, nv9x_fence_req_t *req);
+uint32_t nv9x_chan_pid_cleanup(nv9x_device_t *dev, uint32_t pid);
+int      nv9x_gsp_warm_unload(nv9x_device_t *dev, uint32_t timeout_ms);
+void     nv9x_gsp_destroy(nv9x_device_t *dev);
 
 #ifdef __cplusplus
 }
