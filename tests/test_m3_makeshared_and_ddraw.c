@@ -352,26 +352,87 @@ static void test_makeshared_rejects_bad_image_base_and_malformed_pe(void)
 /* Mock VxD transport & booted RTX 4090 helper                        */
 /* ------------------------------------------------------------------ */
 
+#define MOCK_EV_DMA_COPY    1u
+#define MOCK_EV_DMA_WAIT    2u
+#define MOCK_EV_BO_UNMAP    3u
+#define MOCK_EV_BO_FREE     4u
+#define MOCK_EV_CHAN_SUBMIT 5u
+
 typedef struct mock_pid_transport {
     nv9x_device_t *dev;
     uintptr_t      next_handle;
     uint32_t       open_calls;
     uint32_t       close_calls;
     uint32_t       ioctl_calls;
+    uint32_t       lock_calls;
+    uint32_t       unlock_calls;
+    uint32_t       wait_dma_calls;
     uint32_t       dma_copy_ioctls;
     uint32_t       chan_submit_ioctls;
     uint32_t       gamma_ioctls;
     uint32_t       wait_vblank_ioctls;
+    uint32_t       dead_pid;
+    uint32_t       dma_wait_busy_once;
+    uint32_t       last_closed_pid;
+    uint64_t       last_waited_dma_fence;
     uintptr_t      last_ioctl_handle;
     uint32_t       last_ioctl_pid;
     uint32_t       last_dma_src_handle;
     uint32_t       last_dma_dst_handle;
+    uint32_t       ev_count;
+    uint8_t        ev_log[64];
     struct {
         uintptr_t handle;
         uint32_t  pid;
         uint8_t   open;
-    } slots[32];
+    } slots[128];
 } mock_pid_transport_t;
+
+static void mock_log_ev(mock_pid_transport_t *t, uint8_t ev)
+{
+    if (t->ev_count < 64u) {
+        t->ev_log[t->ev_count++] = ev;
+    }
+}
+
+static void mock_lock(void *user_ctx)
+{
+    mock_pid_transport_t *t = (mock_pid_transport_t *)user_ctx;
+    t->lock_calls += 1u;
+}
+
+static void mock_unlock(void *user_ctx)
+{
+    mock_pid_transport_t *t = (mock_pid_transport_t *)user_ctx;
+    t->unlock_calls += 1u;
+}
+
+static int mock_pid_alive(void *user_ctx, uint32_t pid)
+{
+    mock_pid_transport_t *t = (mock_pid_transport_t *)user_ctx;
+    if (t->dead_pid != 0u && pid == t->dead_pid) {
+        return 0;
+    }
+    return 1;
+}
+
+static int mock_wait_dma_fence(void *user_ctx, uint32_t pid,
+                               uint64_t fence, uint32_t timeout_ms,
+                               uint32_t donotwait)
+{
+    mock_pid_transport_t *t = (mock_pid_transport_t *)user_ctx;
+    (void)pid;
+    (void)timeout_ms;
+
+    t->wait_dma_calls += 1u;
+    t->last_waited_dma_fence = fence;
+    mock_log_ev(t, MOCK_EV_DMA_WAIT);
+    if (donotwait != 0u && t->dma_wait_busy_once != 0u) {
+        t->dma_wait_busy_once = 0u;
+        return 1; /* busy */
+    }
+    return 0;
+}
 
 static uintptr_t mock_open(void *user_ctx, uint32_t pid)
 {
@@ -380,15 +441,16 @@ static uintptr_t mock_open(void *user_ctx, uint32_t pid)
     uint32_t i;
 
     t->open_calls += 1u;
-    for (i = 0u; i < 32u; ++i) {
+    for (i = 0u; i < 128u; ++i) {
         if (t->slots[i].open == 0u && t->slots[i].handle == 0u) {
             t->slots[i].handle = h;
             t->slots[i].pid = pid;
             t->slots[i].open = 1u;
-            break;
+            return h;
         }
     }
-    return h;
+    assert(0 && "mock slot table exhausted");
+    return 0u;
 }
 
 static void mock_close(void *user_ctx, uint32_t pid, uintptr_t handle)
@@ -397,7 +459,8 @@ static void mock_close(void *user_ctx, uint32_t pid, uintptr_t handle)
     uint32_t i;
 
     t->close_calls += 1u;
-    for (i = 0u; i < 32u; ++i) {
+    t->last_closed_pid = pid;
+    for (i = 0u; i < 128u; ++i) {
         if (t->slots[i].handle == handle && t->slots[i].pid == pid) {
             t->slots[i].open = 0u;
             return;
@@ -416,7 +479,7 @@ static int mock_ioctl(void *user_ctx, uint32_t pid, uintptr_t handle,
     uint32_t i;
     int found_open = 0;
 
-    for (i = 0u; i < 32u; ++i) {
+    for (i = 0u; i < 128u; ++i) {
         if (t->slots[i].handle == handle && t->slots[i].pid == pid &&
             t->slots[i].open != 0u) {
             found_open = 1;
@@ -430,14 +493,20 @@ static int mock_ioctl(void *user_ctx, uint32_t pid, uintptr_t handle,
     t->last_ioctl_pid = pid;
     if (code == NV9X_IOCTL_BO_DMA_COPY) {
         t->dma_copy_ioctls += 1u;
+        mock_log_ev(t, MOCK_EV_DMA_COPY);
         if (in_buf != NULL && in_len >= (uint32_t)sizeof(nv9x_dma_copy_req_t)) {
             nv9x_dma_copy_req_t req;
             memcpy(&req, in_buf, sizeof(req));
             t->last_dma_src_handle = req.src_handle;
             t->last_dma_dst_handle = req.dst_handle;
         }
+    } else if (code == NV9X_IOCTL_BO_UNMAP) {
+        mock_log_ev(t, MOCK_EV_BO_UNMAP);
+    } else if (code == NV9X_IOCTL_BO_FREE) {
+        mock_log_ev(t, MOCK_EV_BO_FREE);
     } else if (code == NV9X_IOCTL_CHAN_SUBMIT) {
         t->chan_submit_ioctls += 1u;
+        mock_log_ev(t, MOCK_EV_CHAN_SUBMIT);
     } else if (code == NV9X_IOCTL_SET_GAMMA_LUT) {
         t->gamma_ioctls += 1u;
     } else if (code == NV9X_IOCTL_WAIT_VBLANK) {
@@ -464,6 +533,10 @@ static void install_mock_transport(mock_pid_transport_t *t, nv9x_device_t *dev)
     tr.open_fn = mock_open;
     tr.close_fn = mock_close;
     tr.ioctl_fn = mock_ioctl;
+    tr.lock_fn = mock_lock;
+    tr.unlock_fn = mock_unlock;
+    tr.pid_alive_fn = mock_pid_alive;
+    tr.wait_dma_fence_fn = mock_wait_dma_fence;
 
     nv9x_dd32_reset_handle_table();
     nv9x_dd32_set_vxd_transport(&tr);
@@ -742,45 +815,86 @@ static void test_ddraw_vram_cap_never_sets_sign_bit(void)
     nv9x_ddraw_build_halinfo(ctx, &hal);
     assert(hal.caps.dwVidMemFree < hal.caps.dwVidMemTotal);
     assert((hal.caps.dwVidMemFree & 0x80000000u) == 0u);
+    assert((hal.caps.dwCKeyCaps & NV9X_DDCKEYCAPS_DESTBLT) == 0u);
+    assert((hal.caps.dwCKeyCaps & NV9X_DDCKEYCAPS_SRCBLT) != 0u);
 
-    /* WRITEONLY Lock skips readback; Unlock uploads via 0xC7B5. */
+    /* WRITEONLY Lock skips readback; Unlock uploads via 0xC7B5 and waits before unmap/free. */
     dma_before = tr.dma_copy_ioctls;
+    tr.ev_count = 0u;
+    tr.wait_dma_calls = 0u;
     assert(nv9x_dd_lock(ctx, tex, NV9X_DDLOCK_WRITEONLY, &ptr, &pitch, &ddhal_rc) == NV9X_DD_OK);
     assert(ptr != NULL && pitch >= 256u * 4u);
     assert(tex->bounce_bo_handle != 0u);
     assert(tex->bounce_vram_off >= NV9X_BAR1_LOCKABLE_OFF &&
            tex->bounce_vram_off < NV9X_BAR1_UC_OFF);
     assert(tr.dma_copy_ioctls == dma_before); /* No readback on WRITEONLY */
+    assert(tr.wait_dma_calls == 0u);
     assert(nv9x_dd_unlock(ctx, tex, &ddhal_rc) == NV9X_DD_OK);
     assert(tr.dma_copy_ioctls == dma_before + 1u);
+    assert(tr.wait_dma_calls == 1u);
+    assert(tr.last_waited_dma_fence != 0ULL);
+    assert(tr.ev_count == 4u &&
+           tr.ev_log[0] == MOCK_EV_DMA_COPY &&
+           tr.ev_log[1] == MOCK_EV_DMA_WAIT &&
+           tr.ev_log[2] == MOCK_EV_BO_UNMAP &&
+           tr.ev_log[3] == MOCK_EV_BO_FREE);
     assert(tr.last_dma_dst_handle == tex->bo_handle);
     assert(tex->bounce_bo_handle == 0u);
     assert_no_c8b5(ctx->last_pb, ctx->last_pb_dwords);
     nm = parse_inc_stream(ctx->last_pb, ctx->last_pb_dwords, m, 64u);
     assert(find_method(m, nm, NV9X_METH_SET_OBJECT, &val) && val == NV9X_CLS_CE);
 
-    /* READONLY Lock reads back via 0xC7B5; Unlock skips upload. */
+    /* READONLY Lock reads back via 0xC7B5 and waits before returning ptr; Unlock skips upload. */
     dma_before = tr.dma_copy_ioctls;
+    tr.ev_count = 0u;
+    tr.wait_dma_calls = 0u;
     assert(nv9x_dd_lock(ctx, tex, NV9X_DDLOCK_READONLY, &ptr, &pitch, &ddhal_rc) == NV9X_DD_OK);
     assert(tr.dma_copy_ioctls == dma_before + 1u);
+    assert(tr.wait_dma_calls == 1u);
+    assert(tr.ev_count == 2u &&
+           tr.ev_log[0] == MOCK_EV_DMA_COPY &&
+           tr.ev_log[1] == MOCK_EV_DMA_WAIT);
     assert(tr.last_dma_src_handle == tex->bo_handle);
+    tr.ev_count = 0u;
     assert(nv9x_dd_unlock(ctx, tex, &ddhal_rc) == NV9X_DD_OK);
     assert(tr.dma_copy_ioctls == dma_before + 1u); /* No upload on READONLY */
+    assert(tr.ev_count == 2u &&
+           tr.ev_log[0] == MOCK_EV_BO_UNMAP &&
+           tr.ev_log[1] == MOCK_EV_BO_FREE);
     assert(tex->bounce_bo_handle == 0u);
 
-    /* R/W non-DISCARD Lock reads back AND Unlock uploads. */
+    /* DONOTWAIT Lock while readback DMA fence is busy returns WASSTILLDRAWING and rolls back bounce BO. */
+    tr.dma_wait_busy_once = 1u;
+    tr.ev_count = 0u;
+    assert(nv9x_dd_lock(ctx, tex, NV9X_DDLOCK_READONLY | NV9X_DDLOCK_DONOTWAIT,
+                        &ptr, &pitch, &ddhal_rc) == NV9X_DDERR_WASSTILLDRAWING);
+    assert(tex->bounce_bo_handle == 0u && tex->lock_count == 0u);
+    assert(tr.ev_count == 4u &&
+           tr.ev_log[0] == MOCK_EV_DMA_COPY &&
+           tr.ev_log[1] == MOCK_EV_DMA_WAIT &&
+           tr.ev_log[2] == MOCK_EV_BO_UNMAP &&
+           tr.ev_log[3] == MOCK_EV_BO_FREE);
+    tex->last_dma_fence = 0ULL;
+
+    /* R/W non-DISCARD Lock reads back AND Unlock uploads (both synchronized). */
     dma_before = tr.dma_copy_ioctls;
+    tr.wait_dma_calls = 0u;
     assert(nv9x_dd_lock(ctx, tex, 0u, &ptr, &pitch, &ddhal_rc) == NV9X_DD_OK);
     assert(tr.dma_copy_ioctls == dma_before + 1u);
+    assert(tr.wait_dma_calls == 1u);
     assert(nv9x_dd_unlock(ctx, tex, &ddhal_rc) == NV9X_DD_OK);
     assert(tr.dma_copy_ioctls == dma_before + 2u);
+    assert(tr.wait_dma_calls == 2u);
 
     /* R/W DISCARDCONTENTS skips readback AND Unlock uploads. */
     dma_before = tr.dma_copy_ioctls;
+    tr.wait_dma_calls = 0u;
     assert(nv9x_dd_lock(ctx, tex, NV9X_DDLOCK_DISCARDCONTENTS, &ptr, &pitch, &ddhal_rc) == NV9X_DD_OK);
     assert(tr.dma_copy_ioctls == dma_before);
+    assert(tr.wait_dma_calls == 0u);
     assert(nv9x_dd_unlock(ctx, tex, &ddhal_rc) == NV9X_DD_OK);
     assert(tr.dma_copy_ioctls == dma_before + 1u);
+    assert(tr.wait_dma_calls == 1u);
 
     assert(nv9x_dd_destroy_surface(ctx, zb, &ddhal_rc) == NV9X_DD_OK);
     assert(nv9x_dd_destroy_surface(ctx, rt, &ddhal_rc) == NV9X_DD_OK);
@@ -917,18 +1031,47 @@ static void test_ddraw_surface_routing_blt_flip_overlay_gamma(void)
     assert(find_method(m, nm, NV902D_METH_SET_COLOR_KEY, &val) && val == 0x00FF00FFu);
     assert(find_method(m, nm, NV902D_METH_SET_COLOR_KEY_ENABLE, &val) && val == 1u);
 
-    /* Blt: DSTCOLORKEY (0x902D emitted cleanly without -ENOSYS). */
-    memset(&blt, 0, sizeof(blt));
-    blt.src = offscreen;
-    blt.dst = primary;
-    blt.src_rect.w = 64u; blt.src_rect.h = 64u;
-    blt.dst_rect.w = 64u; blt.dst_rect.h = 64u;
-    blt.flags = NV9X_DDBLT_KEYDESTOVERRIDE;
-    blt.dst_color_key = 0x00112233u;
-    assert(nv9x_dd_blt(ctx, &blt, &ddhal_rc) == NV9X_DD_OK);
-    nm = parse_inc_stream(ctx->last_pb, ctx->last_pb_dwords, m, 64u);
-    assert(find_method(m, nm, NV9X_METH_SET_OBJECT, &val) && val == NV9X_CLS_2D);
-    assert(find_method(m, nm, NV902D_METH_SET_COLOR_KEY, &val) && val == 0x00112233u);
+    /* Blt: DSTCOLORKEY must return UNSUPPORTED without emitting a misrouted 0x902D blit. */
+    {
+        uint32_t submits_before = tr.chan_submit_ioctls;
+        uint32_t blits_before = ctx->blit_count;
+
+        memset(&blt, 0, sizeof(blt));
+        blt.src = offscreen;
+        blt.dst = primary;
+        blt.src_rect.w = 64u; blt.src_rect.h = 64u;
+        blt.dst_rect.w = 64u; blt.dst_rect.h = 64u;
+        blt.flags = NV9X_DDBLT_KEYDESTOVERRIDE;
+        blt.dst_color_key = 0x00112233u;
+        assert(nv9x_dd_blt(ctx, &blt, &ddhal_rc) == NV9X_DDERR_UNSUPPORTED);
+        assert(tr.chan_submit_ioctls == submits_before);
+        assert(ctx->blit_count == blits_before);
+
+        /* Also reject when combined with KEYSRC. */
+        blt.flags = NV9X_DDBLT_KEYDEST | NV9X_DDBLT_KEYSRC;
+        assert(nv9x_dd_blt(ctx, &blt, &ddhal_rc) == NV9X_DDERR_UNSUPPORTED);
+        assert(tr.chan_submit_ioctls == submits_before);
+        assert(ctx->blit_count == blits_before);
+    }
+
+    /* Dependent 0x902D blit must wait on pending DMA fence before submitting. */
+    {
+        tex_a->last_dma_fence = 0x55AAULL;
+        tr.ev_count = 0u;
+        tr.wait_dma_calls = 0u;
+        memset(&blt, 0, sizeof(blt));
+        blt.src = tex_a;
+        blt.dst = primary;
+        blt.src_rect.w = 64u; blt.src_rect.h = 64u;
+        blt.dst_rect.w = 64u; blt.dst_rect.h = 64u;
+        assert(nv9x_dd_blt(ctx, &blt, &ddhal_rc) == NV9X_DD_OK);
+        assert(tr.wait_dma_calls == 1u);
+        assert(tr.last_waited_dma_fence == 0x55AAULL);
+        assert(tex_a->last_dma_fence == 0ULL);
+        assert(tr.ev_count == 2u &&
+               tr.ev_log[0] == MOCK_EV_DMA_WAIT &&
+               tr.ev_log[1] == MOCK_EV_CHAN_SUBMIT);
+    }
 
     /* Blt: Stretch 64x64 -> 128x128 (du_dx = 0.5, bilinear). */
     memset(&blt, 0, sizeof(blt));
@@ -945,19 +1088,63 @@ static void test_ddraw_surface_routing_blt_flip_overlay_gamma(void)
     assert(find_method(m, nm, NV902D_METH_PIXELS_DST_X0 + 0x14u, &val) &&
            val == 0u); /* du_dx_int = 0 */
 
-    /* Flip + GetFlipStatus (VSync ON waits vblank, VSync OFF skips). */
-    ctx->cfg.d3d_vsync_mode = NV9X_VSYNC_ON;
-    vb_before = tr.wait_vblank_ioctls;
-    assert(nv9x_dd_flip(ctx, primary, NULL, NV9X_DDFLIP_WAIT, &ddhal_rc) == NV9X_DD_OK);
-    assert(tr.wait_vblank_ioctls == vb_before + 1u);
-    assert(ctx->flip_count == 1u);
-    assert(nv9x_dd_get_flip_status(ctx, primary, NV9X_DDGFS_ISFLIPDONE, &ddhal_rc) == NV9X_DD_OK);
+    /* Pure scanout-pointer Flip (zero 0xC7B5 copy, backing identity swap) + VSync modes. */
+    {
+        uint64_t orig_prim_va = primary->gpu_va;
+        uint64_t orig_back_va = back->gpu_va;
+        uint32_t orig_prim_bo = primary->bo_handle;
+        uint32_t orig_back_bo = back->bo_handle;
+        uint64_t orig_prim_off = primary->vram_off;
+        uint64_t orig_back_off = back->vram_off;
+        uint32_t dma_before = tr.dma_copy_ioctls;
+        uint32_t off_hi = 0u;
+        uint32_t off_lo = 0u;
 
-    ctx->cfg.d3d_vsync_mode = NV9X_VSYNC_OFF;
-    vb_before = tr.wait_vblank_ioctls;
-    assert(nv9x_dd_flip(ctx, primary, back, 0u, &ddhal_rc) == NV9X_DD_OK);
-    assert(tr.wait_vblank_ioctls == vb_before);
-    assert(ctx->flip_count == 2u);
+        /* VSYNC_ON waits vblank and flips scanout to orig_back_va without copying. */
+        ctx->cfg.d3d_vsync_mode = NV9X_VSYNC_ON;
+        vb_before = tr.wait_vblank_ioctls;
+        assert(nv9x_dd_flip(ctx, primary, NULL, NV9X_DDFLIP_WAIT, &ddhal_rc) == NV9X_DD_OK);
+        assert(tr.wait_vblank_ioctls == vb_before + 1u);
+        assert(tr.dma_copy_ioctls == dma_before); /* ZERO 0xC7B5 copy */
+        assert(ctx->flip_count == 1u);
+        assert(ctx->current_primary_id == primary->id);
+        nm = parse_inc_stream(ctx->last_pb, ctx->last_pb_dwords, m, 64u);
+        assert(find_method(m, nm, NV9X_METH_SET_OBJECT, &val) && val == NV9X_CLS_DISP_WIN);
+        assert(find_method(m, nm, NVC67E_METH_SET_OFFSET_UPPER, &off_hi));
+        assert(find_method(m, nm, NVC67E_METH_SET_OFFSET_LOWER, &off_lo));
+        assert((((uint64_t)off_hi << 32) | off_lo) == orig_back_va);
+        assert(primary->gpu_va == orig_back_va && primary->bo_handle == orig_back_bo &&
+               primary->vram_off == orig_back_off);
+        assert(back->gpu_va == orig_prim_va && back->bo_handle == orig_prim_bo &&
+               back->vram_off == orig_prim_off);
+        assert(nv9x_dd_get_flip_status(ctx, primary, NV9X_DDGFS_ISFLIPDONE, &ddhal_rc) == NV9X_DD_OK);
+
+        /* VSYNC_OFF skips vblank and swaps backing identities back to orig_prim_va. */
+        ctx->cfg.d3d_vsync_mode = NV9X_VSYNC_OFF;
+        vb_before = tr.wait_vblank_ioctls;
+        assert(nv9x_dd_flip(ctx, primary, back, 0u, &ddhal_rc) == NV9X_DD_OK);
+        assert(tr.wait_vblank_ioctls == vb_before);
+        assert(tr.dma_copy_ioctls == dma_before);
+        assert(ctx->flip_count == 2u);
+        nm = parse_inc_stream(ctx->last_pb, ctx->last_pb_dwords, m, 64u);
+        assert(find_method(m, nm, NVC67E_METH_SET_OFFSET_UPPER, &off_hi));
+        assert(find_method(m, nm, NVC67E_METH_SET_OFFSET_LOWER, &off_lo));
+        assert((((uint64_t)off_hi << 32) | off_lo) == orig_prim_va);
+        assert(primary->gpu_va == orig_prim_va && back->gpu_va == orig_back_va);
+
+        /* VSYNC_APP waits vblank without DDFLIP_NOVSYNC, skips with DDFLIP_NOVSYNC. */
+        ctx->cfg.d3d_vsync_mode = NV9X_VSYNC_APP;
+        vb_before = tr.wait_vblank_ioctls;
+        assert(nv9x_dd_flip(ctx, primary, NULL, 0u, &ddhal_rc) == NV9X_DD_OK);
+        assert(tr.wait_vblank_ioctls == vb_before + 1u);
+        assert(tr.dma_copy_ioctls == dma_before);
+
+        vb_before = tr.wait_vblank_ioctls;
+        assert(nv9x_dd_flip(ctx, primary, NULL, NV9X_DDFLIP_NOVSYNC, &ddhal_rc) == NV9X_DD_OK);
+        assert(tr.wait_vblank_ioctls == vb_before);
+        assert(tr.dma_copy_ioctls == dma_before);
+        assert(ctx->flip_count == 4u);
+    }
 
     /* GetScanline & WaitVBlank (mock advances scanline by +512 % vtotal on each read). */
     hw->disp_scanline = 321u;
@@ -1033,11 +1220,57 @@ static void test_ddraw_surface_routing_blt_flip_overlay_gamma(void)
     printf("[PASS] test_ddraw_surface_routing_blt_flip_overlay_gamma\n");
 }
 
+static void test_nvdd32_handle_table_refcount_and_reap(void)
+{
+    mock_pid_transport_t tr;
+    uintptr_t h300;
+    uintptr_t h_new;
+    uint32_t i;
+
+    install_mock_transport(&tr, NULL);
+
+    /* Refcounted deferred close: handle stays open until refcount drops to 0. */
+    h300 = nv9x_dd32_acquire_vxd_handle(300u);
+    assert(h300 != 0u);
+    assert(nv9x_dd32_close_vxd_handle(300u) == 0);
+    assert(tr.close_calls == 0u);
+    assert(nv9x_dd32_is_vxd_handle_open(300u) == 0);
+    assert(nv9x_dd32_get_vxd_handle(300u) == 0u);
+    nv9x_dd32_release_vxd_handle(300u, h300);
+    assert(tr.close_calls == 1u);
+    assert(tr.last_closed_pid == 300u);
+    assert(tr.lock_calls > 0u && tr.lock_calls == tr.unlock_calls);
+
+    /* Exhaust all 64 slots with live PIDs; opening PID 2000 must fail. */
+    tr.close_calls = 0u;
+    for (i = 0u; i < NV9X_DD32_MAX_PID_HANDLES; ++i) {
+        assert(nv9x_dd32_get_vxd_handle(1000u + i) != 0u);
+    }
+    assert(nv9x_dd32_get_vxd_handle(2000u) == 0u);
+    assert(tr.close_calls == 0u);
+
+    /* Mark PID 1005 dead; opening PID 2000 must reap PID 1005 and succeed. */
+    tr.dead_pid = 1005u;
+    h_new = nv9x_dd32_get_vxd_handle(2000u);
+    assert(h_new != 0u);
+    assert(tr.close_calls == 1u);
+    assert(tr.last_closed_pid == 1005u);
+    assert(nv9x_dd32_is_vxd_handle_open(1005u) == 0);
+    assert(nv9x_dd32_is_vxd_handle_open(1000u) == 1);
+    assert(nv9x_dd32_is_vxd_handle_open(2000u) == 1);
+    assert(tr.lock_calls == tr.unlock_calls);
+
+    nv9x_dd32_reset_handle_table();
+    assert(tr.lock_calls == tr.unlock_calls);
+    printf("[PASS] test_nvdd32_handle_table_refcount_and_reap\n");
+}
+
 int main(void)
 {
     test_makeshared_sets_shared_flag_and_checksum();
     test_makeshared_rejects_bad_image_base_and_malformed_pe();
     test_nvdd32_per_pid_handle_table_isolation();
+    test_nvdd32_handle_table_refcount_and_reap();
     test_ddraw_vram_cap_never_sets_sign_bit();
     test_ddraw_surface_routing_blt_flip_overlay_gamma();
     printf("ALL test_m3_makeshared_and_ddraw checks passed.\n");

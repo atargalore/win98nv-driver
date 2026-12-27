@@ -238,12 +238,28 @@ typedef int       (*nv9x_dd32_ioctl_fn)(void *user_ctx, uint32_t pid, uintptr_t 
                                         const void *in_buf, uint32_t in_len,
                                         void *out_buf, uint32_t out_len,
                                         uint32_t *bytes_ret);
+typedef void      (*nv9x_dd32_lock_fn)(void *user_ctx);
+typedef void      (*nv9x_dd32_unlock_fn)(void *user_ctx);
+typedef int       (*nv9x_dd32_pid_alive_fn)(void *user_ctx, uint32_t pid);
+/*
+ * Wait for a DMA copy fence returned by NV9X_IOCTL_BO_DMA_COPY (mm->last_fence
+ * domain, separate from channel fences). Returns 0 when signaled, >0 if busy
+ * (donotwait), or <0 on error. When NULL, BO_DMA_COPY is assumed synchronous.
+ */
+typedef int       (*nv9x_dd32_wait_dma_fence_fn)(void *user_ctx, uint32_t pid,
+                                                 uint64_t fence,
+                                                 uint32_t timeout_ms,
+                                                 uint32_t donotwait);
 
 typedef struct nv9x_dd32_vxd_transport {
-    void               *user_ctx;
-    nv9x_dd32_open_fn   open_fn;
-    nv9x_dd32_close_fn  close_fn;
-    nv9x_dd32_ioctl_fn  ioctl_fn;
+    void                        *user_ctx;
+    nv9x_dd32_open_fn            open_fn;
+    nv9x_dd32_close_fn           close_fn;
+    nv9x_dd32_ioctl_fn           ioctl_fn;
+    nv9x_dd32_lock_fn            lock_fn;
+    nv9x_dd32_unlock_fn          unlock_fn;
+    nv9x_dd32_pid_alive_fn       pid_alive_fn;
+    nv9x_dd32_wait_dma_fence_fn  wait_dma_fence_fn;
 } nv9x_dd32_vxd_transport_t;
 
 typedef struct nv9x_dd_rect {
@@ -417,6 +433,8 @@ struct nv9x_dd_ctx {
 void      nv9x_dd32_set_vxd_transport(const nv9x_dd32_vxd_transport_t *transport);
 void      nv9x_dd32_reset_handle_table(void);
 uintptr_t nv9x_dd32_get_vxd_handle(uint32_t pid);
+uintptr_t nv9x_dd32_acquire_vxd_handle(uint32_t pid);
+void      nv9x_dd32_release_vxd_handle(uint32_t pid, uintptr_t handle);
 int       nv9x_dd32_close_vxd_handle(uint32_t pid);
 int       nv9x_dd32_is_vxd_handle_open(uint32_t pid);
 int       nv9x_dd32_ioctl(uint32_t pid, uint32_t code,

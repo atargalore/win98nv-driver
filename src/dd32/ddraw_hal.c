@@ -17,13 +17,86 @@
 
 typedef struct nv9x_pid_handle_entry {
     uint32_t  pid;
+    uint32_t  refcount;
     uint8_t   in_use;
-    uint8_t   pad[3];
+    uint8_t   closing;
+    uint8_t   pad[2];
     uintptr_t handle;
 } nv9x_pid_handle_entry_t;
 
+typedef struct nv9x_pid_snap {
+    uint32_t  slot;
+    uint32_t  pid;
+    uintptr_t handle;
+} nv9x_pid_snap_t;
+
+typedef struct nv9x_table_guard {
+    nv9x_dd32_vxd_transport_t tr;
+    int                       use_hooks;
+} nv9x_table_guard_t;
+
 static nv9x_dd32_vxd_transport_t g_vxd_transport;
 static nv9x_pid_handle_entry_t   g_pid_handles[NV9X_DD32_MAX_PID_HANDLES];
+
+#if defined(__GNUC__) || defined(__clang__)
+static volatile unsigned char g_transport_spin = 0u;
+static volatile unsigned char g_handle_spin = 0u;
+
+static void dd32_spin_lock(volatile unsigned char *lock)
+{
+    while (__atomic_test_and_set(lock, __ATOMIC_ACQUIRE)) {
+        /* spin */
+    }
+}
+
+static void dd32_spin_unlock(volatile unsigned char *lock)
+{
+    __atomic_clear(lock, __ATOMIC_RELEASE);
+}
+#else
+static volatile uint32_t g_transport_spin = 0u;
+static volatile uint32_t g_handle_spin = 0u;
+
+static void dd32_spin_lock(volatile uint32_t *lock)
+{
+    while (*lock != 0u) {
+        /* spin */
+    }
+    *lock = 1u;
+}
+
+static void dd32_spin_unlock(volatile uint32_t *lock)
+{
+    *lock = 0u;
+}
+#endif
+
+static void dd32_snapshot_transport(nv9x_dd32_vxd_transport_t *out)
+{
+    dd32_spin_lock(&g_transport_spin);
+    *out = g_vxd_transport;
+    dd32_spin_unlock(&g_transport_spin);
+}
+
+static void dd32_table_lock(nv9x_table_guard_t *g)
+{
+    dd32_snapshot_transport(&g->tr);
+    g->use_hooks = (g->tr.lock_fn != NULL && g->tr.unlock_fn != NULL) ? 1 : 0;
+    if (g->use_hooks) {
+        g->tr.lock_fn(g->tr.user_ctx);
+    } else {
+        dd32_spin_lock(&g_handle_spin);
+    }
+}
+
+static void dd32_table_unlock(const nv9x_table_guard_t *g)
+{
+    if (g->use_hooks) {
+        g->tr.unlock_fn(g->tr.user_ctx);
+    } else {
+        dd32_spin_unlock(&g_handle_spin);
+    }
+}
 
 /* ------------------------------------------------------------------ */
 /* Per-PID VxD Handle Table                                           */
@@ -31,98 +104,316 @@ static nv9x_pid_handle_entry_t   g_pid_handles[NV9X_DD32_MAX_PID_HANDLES];
 
 void nv9x_dd32_set_vxd_transport(const nv9x_dd32_vxd_transport_t *transport)
 {
+    dd32_spin_lock(&g_transport_spin);
     if (transport == NULL) {
         memset(&g_vxd_transport, 0, sizeof(g_vxd_transport));
-        return;
+    } else {
+        g_vxd_transport = *transport;
     }
-    g_vxd_transport = *transport;
+    dd32_spin_unlock(&g_transport_spin);
 }
 
 void nv9x_dd32_reset_handle_table(void)
 {
+    nv9x_table_guard_t g;
+    nv9x_pid_snap_t to_close[NV9X_DD32_MAX_PID_HANDLES];
+    uint32_t close_count = 0u;
     uint32_t i;
 
+    dd32_table_lock(&g);
     for (i = 0u; i < NV9X_DD32_MAX_PID_HANDLES; ++i) {
-        if (g_pid_handles[i].in_use != 0u && g_vxd_transport.close_fn != NULL) {
-            g_vxd_transport.close_fn(g_vxd_transport.user_ctx,
-                                     g_pid_handles[i].pid,
-                                     g_pid_handles[i].handle);
+        if (g_pid_handles[i].in_use != 0u) {
+            to_close[close_count].slot = i;
+            to_close[close_count].pid = g_pid_handles[i].pid;
+            to_close[close_count].handle = g_pid_handles[i].handle;
+            close_count += 1u;
         }
     }
     memset(g_pid_handles, 0, sizeof(g_pid_handles));
+    dd32_table_unlock(&g);
+
+    if (g.tr.close_fn != NULL) {
+        for (i = 0u; i < close_count; ++i) {
+            g.tr.close_fn(g.tr.user_ctx, to_close[i].pid, to_close[i].handle);
+        }
+    }
 }
 
-uintptr_t nv9x_dd32_get_vxd_handle(uint32_t pid)
+static uint32_t dd32_reap_dead_pids(const nv9x_dd32_vxd_transport_t *tr)
 {
+    nv9x_table_guard_t g;
+    nv9x_pid_snap_t snap[NV9X_DD32_MAX_PID_HANDLES];
+    nv9x_pid_snap_t to_close[NV9X_DD32_MAX_PID_HANDLES];
+    uint32_t snap_count = 0u;
+    uint32_t dead_count = 0u;
+    uint32_t closed_count = 0u;
+    uint32_t i;
+
+    if (tr->pid_alive_fn == NULL) {
+        return 0u;
+    }
+
+    dd32_table_lock(&g);
+    for (i = 0u; i < NV9X_DD32_MAX_PID_HANDLES; ++i) {
+        if (g_pid_handles[i].in_use != 0u &&
+            g_pid_handles[i].closing == 0u &&
+            g_pid_handles[i].refcount == 0u) {
+            snap[snap_count].slot = i;
+            snap[snap_count].pid = g_pid_handles[i].pid;
+            snap[snap_count].handle = g_pid_handles[i].handle;
+            snap_count += 1u;
+        }
+    }
+    dd32_table_unlock(&g);
+
+    for (i = 0u; i < snap_count; ++i) {
+        if (tr->pid_alive_fn(tr->user_ctx, snap[i].pid) == 0) {
+            snap[dead_count++] = snap[i];
+        }
+    }
+    if (dead_count == 0u) {
+        return 0u;
+    }
+
+    dd32_table_lock(&g);
+    for (i = 0u; i < dead_count; ++i) {
+        nv9x_pid_handle_entry_t *e = &g_pid_handles[snap[i].slot];
+        if (e->in_use != 0u && e->closing == 0u && e->refcount == 0u &&
+            e->pid == snap[i].pid && e->handle == snap[i].handle) {
+            to_close[closed_count++] = snap[i];
+            memset(e, 0, sizeof(*e));
+        }
+    }
+    dd32_table_unlock(&g);
+
+    if (tr->close_fn != NULL) {
+        for (i = 0u; i < closed_count; ++i) {
+            tr->close_fn(tr->user_ctx, to_close[i].pid, to_close[i].handle);
+        }
+    }
+    return closed_count;
+}
+
+static uintptr_t dd32_open_or_find_handle(uint32_t pid, int take_ref)
+{
+    nv9x_table_guard_t g;
+    nv9x_dd32_vxd_transport_t tr;
     uint32_t i;
     uint32_t free_slot = NV9X_DD32_MAX_PID_HANDLES;
     uintptr_t h;
+    uintptr_t existing = 0u;
+    int closing_hit = 0;
 
     /* Kernel PID 0 is reserved exclusively for Ring-0 internal BOs. */
     if (pid == 0u) {
         return 0u;
     }
 
+    dd32_table_lock(&g);
+    tr = g.tr;
     for (i = 0u; i < NV9X_DD32_MAX_PID_HANDLES; ++i) {
         if (g_pid_handles[i].in_use != 0u) {
             if (g_pid_handles[i].pid == pid) {
-                return g_pid_handles[i].handle;
+                if (g_pid_handles[i].closing != 0u) {
+                    closing_hit = 1;
+                } else {
+                    if (take_ref) {
+                        g_pid_handles[i].refcount += 1u;
+                    }
+                    existing = g_pid_handles[i].handle;
+                }
+                break;
             }
         } else if (free_slot == NV9X_DD32_MAX_PID_HANDLES) {
             free_slot = i;
         }
     }
+    dd32_table_unlock(&g);
 
-    if (free_slot == NV9X_DD32_MAX_PID_HANDLES || g_vxd_transport.open_fn == NULL) {
+    if (closing_hit) {
+        return 0u;
+    }
+    if (existing != 0u) {
+        return existing;
+    }
+    if (tr.open_fn == NULL) {
         return 0u;
     }
 
-    h = g_vxd_transport.open_fn(g_vxd_transport.user_ctx, pid);
+    if (free_slot == NV9X_DD32_MAX_PID_HANDLES) {
+        if (dd32_reap_dead_pids(&tr) == 0u) {
+            return 0u;
+        }
+        dd32_table_lock(&g);
+        for (i = 0u; i < NV9X_DD32_MAX_PID_HANDLES; ++i) {
+            if (g_pid_handles[i].in_use != 0u) {
+                if (g_pid_handles[i].pid == pid) {
+                    if (g_pid_handles[i].closing != 0u) {
+                        closing_hit = 1;
+                    } else {
+                        if (take_ref) {
+                            g_pid_handles[i].refcount += 1u;
+                        }
+                        existing = g_pid_handles[i].handle;
+                    }
+                    break;
+                }
+            } else if (free_slot == NV9X_DD32_MAX_PID_HANDLES) {
+                free_slot = i;
+            }
+        }
+        dd32_table_unlock(&g);
+
+        if (closing_hit) {
+            return 0u;
+        }
+        if (existing != 0u) {
+            return existing;
+        }
+        if (free_slot == NV9X_DD32_MAX_PID_HANDLES) {
+            return 0u;
+        }
+    }
+
+    h = tr.open_fn(tr.user_ctx, pid);
     if (h == 0u || h == (uintptr_t)-1) {
         return 0u;
     }
 
-    g_pid_handles[free_slot].pid = pid;
-    g_pid_handles[free_slot].handle = h;
-    g_pid_handles[free_slot].in_use = 1u;
-    return h;
+    /* Re-lock and re-check against concurrent open/close/exhaustion. */
+    dd32_table_lock(&g);
+    free_slot = NV9X_DD32_MAX_PID_HANDLES;
+    for (i = 0u; i < NV9X_DD32_MAX_PID_HANDLES; ++i) {
+        if (g_pid_handles[i].in_use != 0u) {
+            if (g_pid_handles[i].pid == pid) {
+                if (g_pid_handles[i].closing != 0u) {
+                    closing_hit = 1;
+                } else {
+                    if (take_ref) {
+                        g_pid_handles[i].refcount += 1u;
+                    }
+                    existing = g_pid_handles[i].handle;
+                }
+                break;
+            }
+        } else if (free_slot == NV9X_DD32_MAX_PID_HANDLES) {
+            free_slot = i;
+        }
+    }
+    if (closing_hit == 0 && existing == 0u && free_slot < NV9X_DD32_MAX_PID_HANDLES) {
+        g_pid_handles[free_slot].pid = pid;
+        g_pid_handles[free_slot].handle = h;
+        g_pid_handles[free_slot].refcount = take_ref ? 1u : 0u;
+        g_pid_handles[free_slot].closing = 0u;
+        g_pid_handles[free_slot].in_use = 1u;
+        dd32_table_unlock(&g);
+        return h;
+    }
+    dd32_table_unlock(&g);
+
+    /* Duplicate open lost the race or table filled concurrently; close outside lock. */
+    if (tr.close_fn != NULL) {
+        tr.close_fn(tr.user_ctx, pid, h);
+    }
+    return closing_hit ? 0u : existing;
+}
+
+uintptr_t nv9x_dd32_get_vxd_handle(uint32_t pid)
+{
+    return dd32_open_or_find_handle(pid, 0);
+}
+
+uintptr_t nv9x_dd32_acquire_vxd_handle(uint32_t pid)
+{
+    return dd32_open_or_find_handle(pid, 1);
+}
+
+void nv9x_dd32_release_vxd_handle(uint32_t pid, uintptr_t handle)
+{
+    nv9x_table_guard_t g;
+    uint32_t i;
+    int do_close = 0;
+
+    if (pid == 0u || handle == 0u) {
+        return;
+    }
+
+    dd32_table_lock(&g);
+    for (i = 0u; i < NV9X_DD32_MAX_PID_HANDLES; ++i) {
+        nv9x_pid_handle_entry_t *e = &g_pid_handles[i];
+        if (e->in_use != 0u && e->pid == pid && e->handle == handle) {
+            if (e->refcount > 0u) {
+                e->refcount -= 1u;
+            }
+            if (e->refcount == 0u && e->closing != 0u) {
+                memset(e, 0, sizeof(*e));
+                do_close = 1;
+            }
+            break;
+        }
+    }
+    dd32_table_unlock(&g);
+
+    if (do_close && g.tr.close_fn != NULL) {
+        g.tr.close_fn(g.tr.user_ctx, pid, handle);
+    }
 }
 
 int nv9x_dd32_close_vxd_handle(uint32_t pid)
 {
+    nv9x_table_guard_t g;
     uint32_t i;
+    int found = 0;
+    int do_close = 0;
+    uintptr_t h = 0u;
 
     if (pid == 0u) {
         return -1;
     }
+
+    dd32_table_lock(&g);
     for (i = 0u; i < NV9X_DD32_MAX_PID_HANDLES; ++i) {
-        if (g_pid_handles[i].in_use != 0u && g_pid_handles[i].pid == pid) {
-            uintptr_t h = g_pid_handles[i].handle;
-            g_pid_handles[i].in_use = 0u;
-            g_pid_handles[i].pid = 0u;
-            g_pid_handles[i].handle = 0u;
-            if (g_vxd_transport.close_fn != NULL) {
-                g_vxd_transport.close_fn(g_vxd_transport.user_ctx, pid, h);
+        nv9x_pid_handle_entry_t *e = &g_pid_handles[i];
+        if (e->in_use != 0u && e->pid == pid && e->closing == 0u) {
+            found = 1;
+            e->closing = 1u;
+            if (e->refcount == 0u) {
+                h = e->handle;
+                memset(e, 0, sizeof(*e));
+                do_close = 1;
             }
-            return 0;
+            break;
         }
     }
-    return -1;
+    dd32_table_unlock(&g);
+
+    if (do_close && g.tr.close_fn != NULL) {
+        g.tr.close_fn(g.tr.user_ctx, pid, h);
+    }
+    return found ? 0 : -1;
 }
 
 int nv9x_dd32_is_vxd_handle_open(uint32_t pid)
 {
+    nv9x_table_guard_t g;
     uint32_t i;
+    int open = 0;
 
     if (pid == 0u) {
         return 0;
     }
+
+    dd32_table_lock(&g);
     for (i = 0u; i < NV9X_DD32_MAX_PID_HANDLES; ++i) {
-        if (g_pid_handles[i].in_use != 0u && g_pid_handles[i].pid == pid) {
-            return 1;
+        if (g_pid_handles[i].in_use != 0u &&
+            g_pid_handles[i].closing == 0u &&
+            g_pid_handles[i].pid == pid) {
+            open = 1;
+            break;
         }
     }
-    return 0;
+    dd32_table_unlock(&g);
+    return open;
 }
 
 int nv9x_dd32_ioctl(uint32_t pid, uint32_t code,
@@ -130,18 +421,23 @@ int nv9x_dd32_ioctl(uint32_t pid, uint32_t code,
                     void *out_buf, uint32_t out_len,
                     uint32_t *bytes_ret)
 {
+    nv9x_dd32_vxd_transport_t tr;
     uintptr_t h;
+    int rc;
 
-    if (g_vxd_transport.ioctl_fn == NULL) {
+    dd32_snapshot_transport(&tr);
+    if (tr.ioctl_fn == NULL) {
         return -1;
     }
-    h = nv9x_dd32_get_vxd_handle(pid);
+    h = nv9x_dd32_acquire_vxd_handle(pid);
     if (h == 0u) {
         return -1;
     }
-    return g_vxd_transport.ioctl_fn(g_vxd_transport.user_ctx, pid, h,
-                                    code, in_buf, in_len,
-                                    out_buf, out_len, bytes_ret);
+    rc = tr.ioctl_fn(tr.user_ctx, pid, h,
+                     code, in_buf, in_len,
+                     out_buf, out_len, bytes_ret);
+    nv9x_dd32_release_vxd_handle(pid, h);
+    return rc;
 }
 
 /* ------------------------------------------------------------------ */
@@ -393,32 +689,73 @@ static int dd_emit_ce_copy(nv9x_dd_ctx_t *ctx,
     return 0;
 }
 
-static int dd_sync_surface_fence(nv9x_dd_ctx_t *ctx, const nv9x_dd_surface_t *surf,
+static int dd_sync_dma_fence(nv9x_dd_ctx_t *ctx, nv9x_dd_surface_t *surf,
+                             uint32_t donotwait)
+{
+    nv9x_dd32_vxd_transport_t tr;
+    int rc;
+
+    if (surf == NULL || surf->last_dma_fence == 0ULL) {
+        return 0;
+    }
+
+    dd32_snapshot_transport(&tr);
+    if (tr.wait_dma_fence_fn != NULL) {
+        rc = tr.wait_dma_fence_fn(tr.user_ctx, ctx->pid, surf->last_dma_fence,
+                                  donotwait ? 0u : 1000u, donotwait);
+        if (rc != 0) {
+            return rc;
+        }
+    }
+    /*
+     * When no wait_dma_fence_fn hook is supplied, NV9X_IOCTL_BO_DMA_COPY in
+     * the frozen v1 ABI commits synchronously into dev->mm->cmd_ring (and
+     * mm->last_fence is distinct from channel fences, so it must never be
+     * passed to NV9X_IOCTL_CHAN_WAIT_FENCE).
+     */
+    surf->last_dma_fence = 0ULL;
+    return 0;
+}
+
+static int dd_sync_surface_fence(nv9x_dd_ctx_t *ctx, nv9x_dd_surface_t *surf,
                                  uint32_t donotwait)
 {
-    nv9x_fence_req_t req;
-    uint32_t ret_bytes = 0u;
-    uint32_t code;
-    int rc;
+    int dma_rc;
+
+    if (surf == NULL) {
+        return 0;
+    }
+
+    dma_rc = dd_sync_dma_fence(ctx, surf, donotwait);
+    if (dma_rc != 0) {
+        return dma_rc;
+    }
 
     if (surf->last_fence == 0ULL || ctx->chan_handle == 0u) {
         return 0;
     }
 
-    memset(&req, 0, sizeof(req));
-    req.chan_handle = ctx->chan_handle;
-    req.fence = surf->last_fence;
-    req.timeout_ms = donotwait ? 0u : 1000u;
-    code = donotwait ? NV9X_IOCTL_CHAN_QUERY_FENCE : NV9X_IOCTL_CHAN_WAIT_FENCE;
+    {
+        nv9x_fence_req_t req;
+        uint32_t ret_bytes = 0u;
+        uint32_t code;
+        int rc;
 
-    rc = nv9x_dd32_ioctl(ctx->pid, code,
-                         &req, (uint32_t)sizeof(req),
-                         &req, (uint32_t)sizeof(req), &ret_bytes);
-    if (rc != 0) {
-        return rc;
-    }
-    if (req.signaled == 0u) {
-        return 1; /* busy */
+        memset(&req, 0, sizeof(req));
+        req.chan_handle = ctx->chan_handle;
+        req.fence = surf->last_fence;
+        req.timeout_ms = donotwait ? 0u : 1000u;
+        code = donotwait ? NV9X_IOCTL_CHAN_QUERY_FENCE : NV9X_IOCTL_CHAN_WAIT_FENCE;
+
+        rc = nv9x_dd32_ioctl(ctx->pid, code,
+                             &req, (uint32_t)sizeof(req),
+                             &req, (uint32_t)sizeof(req), &ret_bytes);
+        if (rc != 0) {
+            return rc;
+        }
+        if (req.signaled == 0u) {
+            return 1; /* busy */
+        }
     }
     return 0;
 }
@@ -580,7 +917,6 @@ void nv9x_ddraw_build_halinfo(nv9x_dd_ctx_t *ctx, nv9x_ddhalinfo_t *out)
                         NV9X_DDCAPS2_FLIPINTERVAL |
                         NV9X_DDCAPS2_FLIPNOVSYNC;
     out->caps.dwCKeyCaps = NV9X_DDCKEYCAPS_SRCBLT |
-                           NV9X_DDCKEYCAPS_DESTBLT |
                            NV9X_DDCKEYCAPS_SRCOVERLAY |
                            NV9X_DDCKEYCAPS_DESTOVERLAY;
     /* Clamped strictly <= 512 MB so bit 31 (sign bit) is always 0. */
@@ -838,6 +1174,8 @@ uint32_t nv9x_dd_lock(nv9x_dd_ctx_t *ctx, nv9x_dd_surface_t *surf,
             if ((flags & NV9X_DDLOCK_WRITEONLY) == 0u &&
                 (flags & NV9X_DDLOCK_DISCARDCONTENTS) == 0u) {
                 uint64_t dma_fence = 0ULL;
+                int dma_sync_rc;
+
                 rc = dd_emit_ce_copy(ctx,
                                      surf->bo_handle, surf->gpu_va, 0ULL,
                                      alloc.handle, mreq.gpu_va, 0ULL,
@@ -852,6 +1190,17 @@ uint32_t nv9x_dd_lock(nv9x_dd_ctx_t *ctx, nv9x_dd_surface_t *surf,
                     return NV9X_DDERR_GENERIC;
                 }
                 surf->last_dma_fence = dma_fence;
+                dma_sync_rc = dd_sync_dma_fence(ctx, surf, donotwait);
+                if (dma_sync_rc != 0) {
+                    memset(&freq, 0, sizeof(freq));
+                    freq.handle = alloc.handle;
+                    (void)nv9x_dd32_ioctl(ctx->pid, NV9X_IOCTL_BO_UNMAP,
+                                          &freq, (uint32_t)sizeof(freq), NULL, 0u, NULL);
+                    (void)nv9x_dd32_ioctl(ctx->pid, NV9X_IOCTL_BO_FREE,
+                                          &freq, (uint32_t)sizeof(freq), NULL, 0u, NULL);
+                    return (dma_sync_rc > 0) ? NV9X_DDERR_WASSTILLDRAWING
+                                             : NV9X_DDERR_GENERIC;
+                }
             }
 
             surf->bounce_bo_handle = alloc.handle;
@@ -922,6 +1271,11 @@ uint32_t nv9x_dd_unlock(nv9x_dd_ctx_t *ctx, nv9x_dd_surface_t *surf,
             }
         }
 
+        /* Ensure any in-flight DMA copy reading/writing bounce_bo_handle completes before unmap/free. */
+        if (surf->last_dma_fence != 0ULL && dd_sync_dma_fence(ctx, surf, 0u) != 0) {
+            ret_dd = NV9X_DDERR_GENERIC;
+        }
+
         memset(&freq, 0, sizeof(freq));
         freq.handle = surf->bounce_bo_handle;
         (void)nv9x_dd32_ioctl(ctx->pid, NV9X_IOCTL_BO_UNMAP,
@@ -979,6 +1333,15 @@ uint32_t nv9x_dd_blt(nv9x_dd_ctx_t *ctx, const nv9x_dd_blt_params_t *params,
     has_src_key = ((params->flags & (NV9X_DDBLT_KEYSRC | NV9X_DDBLT_KEYSRCOVERRIDE)) != 0u);
     has_dst_key = ((params->flags & (NV9X_DDBLT_KEYDEST | NV9X_DDBLT_KEYDESTOVERRIDE)) != 0u);
 
+    /*
+     * FERMI_TWOD_A (0x902D) exposes only a source color-key register; never
+     * write a destination color key into NV902D_METH_SET_COLOR_KEY. Reject
+     * even when KEYSRC is also set until a 3D pass backs DESTBLT in Task 12.
+     */
+    if (has_dst_key) {
+        return NV9X_DDERR_UNSUPPORTED;
+    }
+
     if (!is_colorfill) {
         if (src == NULL || src->in_use == 0u) {
             return NV9X_DDERR_INVALIDPARAMS;
@@ -986,9 +1349,26 @@ uint32_t nv9x_dd_blt(nv9x_dd_ctx_t *ctx, const nv9x_dd_blt_params_t *params,
         if (!dd_rect_in_bounds(&params->src_rect, src->width, src->height)) {
             return NV9X_DDERR_INVALIDPARAMS;
         }
+    }
 
+    /* Ensure prior DMA/channel work on dst (and src) completed before dependent blit. */
+    {
+        uint32_t donotwait = ((params->flags & NV9X_DDBLT_DONOTWAIT) != 0u) ? 1u : 0u;
+        int sync_rc = dd_sync_surface_fence(ctx, dst, donotwait);
+        if (sync_rc != 0) {
+            return (sync_rc > 0) ? NV9X_DDERR_WASSTILLDRAWING : NV9X_DDERR_GENERIC;
+        }
+        if (!is_colorfill && src != dst) {
+            sync_rc = dd_sync_surface_fence(ctx, src, donotwait);
+            if (sync_rc != 0) {
+                return (sync_rc > 0) ? NV9X_DDERR_WASSTILLDRAWING : NV9X_DDERR_GENERIC;
+            }
+        }
+    }
+
+    if (!is_colorfill) {
         /* Fast path: full-surface unkeyed equal-size copy involving High VRAM uses 0xC7B5 CE. */
-        if (!has_src_key && !has_dst_key &&
+        if (!has_src_key &&
             src->in_high_vram != 0u && dst->in_high_vram != 0u &&
             params->src_rect.x == 0u && params->src_rect.y == 0u &&
             params->dst_rect.x == 0u && params->dst_rect.y == 0u &&
@@ -1074,19 +1454,16 @@ uint32_t nv9x_dd_blt(nv9x_dd_ctx_t *ctx, const nv9x_dd_blt_params_t *params,
         }
 
         /*
-         * Submit directly via chan_submit so both DSTCOLORKEY (which kernel
-         * nv9x_blit_2d rejects with -ENOSYS) and arbitrary stretch ratios emit
+         * Submit directly via chan_submit so arbitrary stretch ratios emit
          * complete FERMI_TWOD_A (0x902D) command streams on the channel.
+         * NV902D_METH_SET_COLOR_KEY is strictly source color key; DSTCOLORKEY
+         * is rejected above with NV9X_DDERR_UNSUPPORTED.
          */
-        if (has_src_key || has_dst_key) {
+        if (has_src_key) {
             uint32_t ckey[3];
-            uint32_t key_val = has_src_key
-                                   ? ((params->flags & NV9X_DDBLT_KEYSRCOVERRIDE) != 0u
-                                          ? params->src_color_key
-                                          : src->src_color_key)
-                                   : ((params->flags & NV9X_DDBLT_KEYDESTOVERRIDE) != 0u
-                                          ? params->dst_color_key
-                                          : dst->dst_color_key);
+            uint32_t key_val = ((params->flags & NV9X_DDBLT_KEYSRCOVERRIDE) != 0u)
+                                   ? params->src_color_key
+                                   : src->src_color_key;
             ckey[0] = NV902D_COLOR_KEY_FMT_A8R8G8B8;
             ckey[1] = key_val;
             ckey[2] = 1u;
@@ -1176,6 +1553,20 @@ uint32_t nv9x_dd_flip(nv9x_dd_ctx_t *ctx, nv9x_dd_surface_t *surf,
     if (target->in_use == 0u) {
         return NV9X_DDERR_INVALIDOBJECT;
     }
+    if (target != surf &&
+        (target->width != surf->width || target->height != surf->height ||
+         target->bpp != surf->bpp || target->pitch != surf->pitch ||
+         target->byte_size != surf->byte_size)) {
+        return NV9X_DDERR_INVALIDPARAMS;
+    }
+
+    if (target != surf) {
+        uint32_t donotwait = ((flags & NV9X_DDFLIP_DONOTWAIT) != 0u) ? 1u : 0u;
+        int dma_rc = dd_sync_dma_fence(ctx, target, donotwait);
+        if (dma_rc != 0) {
+            return (dma_rc > 0) ? NV9X_DDERR_WASSTILLDRAWING : NV9X_DDERR_GENERIC;
+        }
+    }
 
     if (ctx->cfg.d3d_vsync_mode == NV9X_VSYNC_ON) {
         need_vsync = 1;
@@ -1191,20 +1582,11 @@ uint32_t nv9x_dd_flip(nv9x_dd_ctx_t *ctx, nv9x_dd_surface_t *surf,
         }
     }
 
-    if (target != surf && target->pitch == surf->pitch &&
-        target->byte_size == surf->byte_size) {
-        uint64_t dma_fence = 0ULL;
-        if (dd_emit_ce_copy(ctx,
-                            target->bo_handle, target->gpu_va, 0ULL,
-                            surf->bo_handle, surf->gpu_va, 0ULL,
-                            surf->byte_size, &dma_fence) != 0) {
-            return NV9X_DDERR_GENERIC;
-        }
-        target->last_dma_fence = dma_fence;
-        surf->last_dma_fence = dma_fence;
-    }
-
-    /* Emit window base-address flip update on 0xC67E so channel fence tracks flip completion. */
+    /*
+     * Pure scanout-pointer flip (zero wasted full-frame 0xC7B5 copy): point
+     * 0xC67E window DMA directly at target->gpu_va, then swap the backing
+     * identities between surf (new frontbuffer) and target (new backbuffer).
+     */
     nv9x_pb_init(&pb, pb_buf, 16u);
     if (nv9x_pb_emit_1(&pb, NV9X_SUBC_DISP_WIN, NV9X_METH_SET_OBJECT,
                        ctx->cls_disp_win) != 0 ||
@@ -1219,6 +1601,36 @@ uint32_t nv9x_dd_flip(nv9x_dd_ctx_t *ctx, nv9x_dd_surface_t *surf,
         return NV9X_DDERR_GENERIC;
     }
 
+    if (target != surf) {
+        uint32_t tmp_bo = surf->bo_handle;
+        uint64_t tmp_va = surf->gpu_va;
+        uint64_t tmp_off = surf->vram_off;
+        uint64_t tmp_cpu = surf->cpu_ptr;
+        uint32_t tmp_heap = surf->heap;
+        uint8_t  tmp_hi = surf->in_high_vram;
+        uint64_t tmp_fence = surf->last_fence;
+        uint64_t tmp_dma = surf->last_dma_fence;
+
+        surf->bo_handle = target->bo_handle;
+        surf->gpu_va = target->gpu_va;
+        surf->vram_off = target->vram_off;
+        surf->cpu_ptr = target->cpu_ptr;
+        surf->heap = target->heap;
+        surf->in_high_vram = target->in_high_vram;
+        surf->last_fence = target->last_fence;
+        surf->last_dma_fence = target->last_dma_fence;
+
+        target->bo_handle = tmp_bo;
+        target->gpu_va = tmp_va;
+        target->vram_off = tmp_off;
+        target->cpu_ptr = tmp_cpu;
+        target->heap = tmp_heap;
+        target->in_high_vram = tmp_hi;
+        target->last_fence = tmp_fence;
+        target->last_dma_fence = tmp_dma;
+    }
+
+    ctx->current_primary_id = surf->id;
     ctx->last_flip_fence = flip_fence;
     ctx->flip_pending = 1u;
     ctx->flip_count += 1u;
