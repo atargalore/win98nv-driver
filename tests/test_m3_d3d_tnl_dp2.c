@@ -1439,11 +1439,16 @@ static void test_fix_round1_regressions(void)
         assert(di.ddRVal == NV9X_DDERR_UNSUPPORTED);
         assert(di.dwActualSize == 0u);
 
-        memset(&di, 0, sizeof(di));
+        memset(&di, 0xA5, sizeof(di));
         di.dwSize = 16u;
-        di.guidInfo = k_ext_caps;
         assert(nv9x_d3d_get_driver_info(&dd, &di) == NV9X_DDHAL_DRIVER_NOTHANDLED);
-        assert(di.ddRVal == NV9X_DDERR_INVALIDPARAMS);
+        {
+            const uint8_t *raw = (const uint8_t *)&di;
+            size_t b;
+            for (b = 16u; b < sizeof(di); ++b) {
+                assert(raw[b] == 0xA5u);
+            }
+        }
     }
 
     assert(nv9x_d3d_context_destroy(&dd, d3d) == NV9X_DD_OK);

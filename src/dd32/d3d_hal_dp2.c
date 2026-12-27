@@ -1453,8 +1453,6 @@ uint32_t nv9x_d3d_get_driver_info(nv9x_dd_ctx_t *ctx,
     min_size = (uint32_t)(offsetof(nv9x_ddhal_getdriverinfodata_t, ddRVal) +
                           sizeof(req->ddRVal));
     if (req->dwSize < min_size) {
-        req->dwActualSize = 0u;
-        req->ddRVal = NV9X_DDERR_INVALIDPARAMS;
         return NV9X_DDHAL_DRIVER_NOTHANDLED;
     }
 
