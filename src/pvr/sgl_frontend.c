@@ -179,7 +179,8 @@ static void pvr_col_copy(sgl_colour dst, const sgl_colour src)
 }
 
 static int pvr_alloc_convex_slot(nv9x_pvr_ctx_t *ctx, sgl_bool gen_name,
-                                 uint8_t hidden, uint8_t is_lv, int light_name)
+                                 uint8_t hidden, uint8_t is_lv, uint8_t is_sv,
+                                 int light_name)
 {
     uint32_t i;
     (void)gen_name;
@@ -189,7 +190,7 @@ static int pvr_alloc_convex_slot(nv9x_pvr_ctx_t *ctx, sgl_bool gen_name,
             ctx->convexes[i].used = 1u;
             ctx->convexes[i].hidden = hidden;
             ctx->convexes[i].is_light_vol = is_lv;
-            ctx->convexes[i].is_shadow_vol = (is_lv != 0u) ? 0u : 1u;
+            ctx->convexes[i].is_shadow_vol = is_sv;
             ctx->convexes[i].light_name = light_name;
             ctx->cur_convex = (int)i;
             return (int)(i + 1u);
@@ -750,7 +751,7 @@ void CALL_CONV sgl_scale(float x, float y, float z)
 int CALL_CONV sgl_create_convex(sgl_bool generate_name)
 {
     nv9x_pvr_ctx_t *ctx = pvr_ctx();
-    return (ctx != NULL) ? pvr_alloc_convex_slot(ctx, generate_name, 0u, 0u, -1)
+    return (ctx != NULL) ? pvr_alloc_convex_slot(ctx, generate_name, 0u, 0u, 0u, -1)
                          : sgl_err_failed_init;
 }
 
@@ -761,14 +762,15 @@ int CALL_CONV sgl_create_light_volume(const sgl_bool bGenerateName,
     nv9x_pvr_ctx_t *ctx = pvr_ctx();
     return (ctx != NULL)
         ? pvr_alloc_convex_slot(ctx, bGenerateName, 0u,
-                                (bLightVol != 0) ? 1u : 0u, LightName)
+                                (bLightVol != 0) ? 1u : 0u,
+                                (bLightVol != 0) ? 0u : 1u, LightName)
         : sgl_err_failed_init;
 }
 
 int CALL_CONV sgl_create_hidden_convex(sgl_bool bGenerateName)
 {
     nv9x_pvr_ctx_t *ctx = pvr_ctx();
-    return (ctx != NULL) ? pvr_alloc_convex_slot(ctx, bGenerateName, 1u, 0u, -1)
+    return (ctx != NULL) ? pvr_alloc_convex_slot(ctx, bGenerateName, 1u, 0u, 0u, -1)
                          : sgl_err_failed_init;
 }
 
@@ -1868,7 +1870,7 @@ void CALL_CONV sgl_render(const int viewport_or_device,
         sc.bCullBackfacing = (m->cull_mode != sgl_no_cull) ? TRUE : FALSE;
         for (f = 0; f < m->face_count; ++f) {
             const nv9x_pvr_mesh_face_t *mf = &m->faces[f];
-            SGLVERTEX tv[3];
+            SGLVERTEX tv[6];
             int k;
             if (mf->num_verts < 3) continue;
             if (mf->idx[0] < 0 || mf->idx[0] >= m->vert_count ||
@@ -1887,20 +1889,43 @@ void CALL_CONV sgl_render(const int viewport_or_device,
                 tv[k].fUOverW = mv->uv[0];
                 tv[k].fVOverW = mv->uv[1];
             }
-            (void)nv9x_pvr_record_batch(ctx, &sc, 0u, tv, 3u, 0);
+            if (mf->num_verts == 4 &&
+                mf->idx[3] >= 0 && mf->idx[3] < m->vert_count) {
+                const nv9x_pvr_mesh_vert_t *mv3 = &m->verts[mf->idx[3]];
+                tv[3] = tv[0];
+                tv[4] = tv[2];
+                memset(&tv[5], 0, sizeof(tv[5]));
+                tv[5].fX = mv3->pos[0];
+                tv[5].fY = mv3->pos[1];
+                tv[5].fZ = mv3->pos[2];
+                tv[5].fInvW = (mv3->pos[2] > 0.0f) ? (1.0f / mv3->pos[2]) : 1.0f;
+                tv[5].u32Colour = 0xFFFFFFFFu;
+                tv[5].fUOverW = mv3->uv[0];
+                tv[5].fVOverW = mv3->uv[1];
+                (void)nv9x_pvr_record_batch(ctx, &sc, 0u, tv, 6u, 0);
+            } else {
+                (void)nv9x_pvr_record_batch(ctx, &sc, 0u, tv, 3u, 0);
+            }
         }
     }
 
-    /* Emit retained-mode light/shadow volumes. */
+    /* Emit retained-mode light/shadow volumes and visible convex geometry. */
     for (i = 0u; i < NV9X_PVR_MAX_CONVEX; ++i) {
         const nv9x_pvr_convex_t *cv = &ctx->convexes[i];
+        int is_vol = 0;
         int p;
         if (cv->used == 0u || cv->hidden != 0u || cv->planes == NULL) continue;
         if (cv->is_light_vol != 0u) {
             sc.eShadowLightVolMode = ENABLE_LIGHTVOLS;
             sc.u.u32LightVolColour = 0x00FFFFFFu;
+            is_vol = 1;
+        } else if (cv->is_shadow_vol != 0u) {
+            sc.eShadowLightVolMode = ENABLE_SHADOWS;
+            sc.u.fShadowBrightness = 0.5f;
+            is_vol = 1;
         } else {
             sc.eShadowLightVolMode = NO_SHADOWS_OR_LIGHTVOLS;
+            is_vol = 0;
         }
         for (p = 0; p < cv->plane_count; ++p) {
             const nv9x_pvr_plane_t *pl = &cv->planes[p];
@@ -1915,8 +1940,7 @@ void CALL_CONV sgl_render(const int viewport_or_device,
                 tv[k].fInvW = 0.5f;
                 tv[k].u32Colour = 0xFFFFFFFFu;
             }
-            (void)nv9x_pvr_record_batch(ctx, &sc, 0u, tv, 3u,
-                                        (cv->is_light_vol != 0u) ? 1 : 0);
+            (void)nv9x_pvr_record_batch(ctx, &sc, 0u, tv, 3u, is_vol);
         }
     }
 

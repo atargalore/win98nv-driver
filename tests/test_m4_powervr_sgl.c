@@ -235,10 +235,13 @@ static int find_method_val(const pb_method_entry_t *log, size_t n,
 }
 
 typedef struct mock_transport {
-    uint32_t submits;
-    uint32_t last_dwords;
-    uint32_t last_chan;
-    uint64_t last_ptr;
+    uint32_t    submits;
+    uint32_t    last_dwords;
+    uint32_t    last_chan;
+    uint64_t    last_ptr;
+    int         fail_rc;
+    sgl_uint32 *watch_status;
+    sgl_uint32  status_during_ioctl;
 } mock_transport_t;
 
 static int mock_ioctl(void *user_ctx, uint32_t code,
@@ -251,11 +254,17 @@ static int mock_ioctl(void *user_ctx, uint32_t code,
 
     assert(code == NV9X_IOCTL_CHAN_SUBMIT);
     assert(in_buf != NULL && in_len == (uint32_t)sizeof(req));
+    if (t->watch_status != NULL) {
+        t->status_during_ioctl = *t->watch_status;
+    }
     memcpy(&req, in_buf, sizeof(req));
     t->submits += 1u;
     t->last_dwords = req.num_dwords;
     t->last_chan = req.chan_handle;
     t->last_ptr = req.cmd_user_ptr;
+    if (t->fail_rc != 0) {
+        return t->fail_rc;
+    }
     req.fence_out = (uint64_t)t->submits;
     if (out_buf != NULL && out_len >= (uint32_t)sizeof(req)) {
         memcpy(out_buf, &req, sizeof(req));
@@ -661,22 +670,28 @@ static void test_pass_ordering_depth_stencil_gouraud_ddraw_and_ce(void)
     /* Test sgl_use_address_mode emits 0xC7B5 (AMPERE_DMA_COPY_B, never 0xC8B5) readback. */
     memset(&g_addr_cb_params, 0, sizeof(g_addr_cb_params));
     g_addr_cb_params.pMem = fake_addr_mem;
-    g_addr_cb_params.wStride = 256u;
+    g_addr_cb_params.wStride = 640u * 2u; /* 1280 bytes for 640x480x16bpp */
     g_addr_cb_params.bBitsPerPixel = 16u;
     g_addr_cb_calls = 0;
     g_eor_cb_calls = 0;
     assert(sgl_use_address_mode(mock_addr_cb, &status_ptr) == sgl_no_err);
     assert(status_ptr != NULL);
+    tr.watch_status = status_ptr;
+    tr.status_during_ioctl = 99u;
+    tr.fail_rc = 0;
     assert(sgl_use_eor_callback(mock_eor_cb) == sgl_no_err);
 
     sc.eShadowLightVolMode = NO_SHADOWS_OR_LIGHTVOLS;
     sc.u32Flags = SGLTT_GOURAUD;
     sgltri_startofframe(&sc);
+    assert(*status_ptr == SGL_STATUS_RENDER_BUSY);
     sgltri_triangles(&sc, 1, f, v_op);
     sgltri_render(&sc);
 
     assert(g_addr_cb_calls >= 1);
     assert(g_eor_cb_calls == 1);
+    /* Status must remain BUSY inside ioctl_fn and become 0 only after ioctl succeeds. */
+    assert(tr.status_during_ioctl == SGL_STATUS_RENDER_BUSY);
     assert(*status_ptr == 0u);
     assert(ctx.ce_readback_class == NV9X_CLS_CE);
     assert(ctx.ce_readback_class == 0xC7B5u);
@@ -686,6 +701,79 @@ static void test_pass_ordering_depth_stencil_gouraud_ddraw_and_ce(void)
     assert(val == 0xC7B5u && val != 0xC8B5u);
     assert(find_method_val(log, log_n, NV9X_SUBC_CE, NV9X_PVR_METH_CE_DST_ADDR_LO, &val));
     assert(val == (uint32_t)(uintptr_t)fake_addr_mem);
+    assert(find_method_val(log, log_n, NV9X_SUBC_CE, NV9X_PVR_METH_CE_LINE_LENGTH, &val));
+    assert(val == 1280u);
+    assert(find_method_val(log, log_n, NV9X_SUBC_CE, NV9X_PVR_METH_CE_PITCH_OUT, &val));
+    assert(val == 1280u);
+
+    /* Verify exact byte widths for 24bpp (3 Bpp), 8bpp (1 Bpp), and 32bpp (4 Bpp). */
+    g_addr_cb_params.bBitsPerPixel = 24u;
+    g_addr_cb_params.wStride = 640u * 3u;
+    sgltri_startofframe(&sc);
+    sgltri_triangles(&sc, 1, f, v_op);
+    assert(nv9x_pvr_submit_frame(&ctx) == 0);
+    log_n = decode_pb(ctx.pb_buf, ctx.pb.count_dwords, log, 1024u);
+    assert(find_method_val(log, log_n, NV9X_SUBC_CE, NV9X_PVR_METH_CE_LINE_LENGTH, &val));
+    assert(val == 1920u);
+
+    g_addr_cb_params.bBitsPerPixel = 8u;
+    g_addr_cb_params.wStride = 640u;
+    sgltri_startofframe(&sc);
+    sgltri_triangles(&sc, 1, f, v_op);
+    assert(nv9x_pvr_submit_frame(&ctx) == 0);
+    log_n = decode_pb(ctx.pb_buf, ctx.pb.count_dwords, log, 1024u);
+    assert(find_method_val(log, log_n, NV9X_SUBC_CE, NV9X_PVR_METH_CE_LINE_LENGTH, &val));
+    assert(val == 640u);
+
+    g_addr_cb_params.bBitsPerPixel = 32u;
+    g_addr_cb_params.wStride = 640u * 4u;
+    sgltri_startofframe(&sc);
+    sgltri_triangles(&sc, 1, f, v_op);
+    assert(nv9x_pvr_submit_frame(&ctx) == 0);
+    log_n = decode_pb(ctx.pb_buf, ctx.pb.count_dwords, log, 1024u);
+    assert(find_method_val(log, log_n, NV9X_SUBC_CE, NV9X_PVR_METH_CE_LINE_LENGTH, &val));
+    assert(val == 2560u);
+
+    /* Negative check: wStride < line_len fails closed without emitting 0xC7B5. */
+    {
+        uint32_t prev_ce_count = ctx.ce_readback_count;
+        g_addr_cb_params.bBitsPerPixel = 16u;
+        g_addr_cb_params.wStride = 256u; /* too small for 640 * 2 = 1280 */
+        sgltri_startofframe(&sc);
+        sgltri_triangles(&sc, 1, f, v_op);
+        assert(nv9x_pvr_submit_frame(&ctx) == -EINVAL);
+        assert(ctx.ce_readback_count == prev_ce_count);
+        assert(ctx.batch_count == 0u && ctx.vert_count == 0u && ctx.in_frame == 0u);
+        assert(*status_ptr == NV9X_PVR_STATUS_ERROR);
+        assert((*status_ptr & SGL_STATUS_RENDER_BUSY) == 0u);
+        log_n = decode_pb(ctx.pb_buf, ctx.pb.count_dwords, log, 1024u);
+        assert(!find_method_val(log, log_n, NV9X_SUBC_CE, NV9X_PVR_METH_CE_SET_OBJECT, &val));
+    }
+
+    /* Negative check: unsupported bpp fails closed without emitting 0xC7B5. */
+    {
+        uint32_t prev_ce_count = ctx.ce_readback_count;
+        g_addr_cb_params.bBitsPerPixel = 7u;
+        g_addr_cb_params.wStride = 2048u;
+        sgltri_startofframe(&sc);
+        sgltri_triangles(&sc, 1, f, v_op);
+        assert(nv9x_pvr_submit_frame(&ctx) == -EINVAL);
+        assert(ctx.ce_readback_count == prev_ce_count);
+        assert(ctx.batch_count == 0u && ctx.vert_count == 0u && ctx.in_frame == 0u);
+        assert(*status_ptr == NV9X_PVR_STATUS_ERROR);
+    }
+
+    /* Negative check: ioctl failure resets frame state and sets error status (not 0 or BUSY). */
+    g_addr_cb_params.bBitsPerPixel = 16u;
+    g_addr_cb_params.wStride = 1280u;
+    tr.fail_rc = -5;
+    sgltri_startofframe(&sc);
+    sgltri_triangles(&sc, 1, f, v_op);
+    assert(nv9x_pvr_submit_frame(&ctx) == -5);
+    assert(ctx.batch_count == 0u && ctx.vert_count == 0u && ctx.in_frame == 0u);
+    assert(*status_ptr == NV9X_PVR_STATUS_ERROR);
+    assert((*status_ptr & SGL_STATUS_RENDER_BUSY) == 0u);
+    tr.fail_rc = 0;
 
     /* Test NO_SORT preserves submission order for translucent batches. */
     ctx.cfg.full_rgb_gouraud = 0u;
@@ -698,6 +786,8 @@ static void test_pass_ordering_depth_stencil_gouraud_ddraw_and_ce(void)
     sgltri_render(&sc);
     assert(ctx.last_pass_invw_order[0] == 0.8f);
     assert(ctx.last_pass_invw_order[1] == 0.2f);
+    assert(*status_ptr == 0u);
+    tr.watch_status = NULL;
 
     /* Test Ada SM89 class selection. */
     nv9x_pvr_ctx_destroy(&ctx);
@@ -723,17 +813,34 @@ static void test_retained_mode_and_sgltri_primitives(void)
     SGLVERTEX v[4];
     int quad[1][4] = { { 0, 1, 2, 3 } };
     sgl_uint16 pair[1][2] = { { 0, 1 } };
-    sgl_vector verts[3] = { { 0.0f, 0.0f, 1.0f }, { 1.0f, 0.0f, 1.0f }, { 0.0f, 1.0f, 1.0f } };
-    int face_ids[3] = { 0, 1, 2 };
+    sgl_vector verts[4] = {
+        { 0.0f, 0.0f, 1.0f },
+        { 1.0f, 0.0f, 1.0f },
+        { 1.0f, 1.0f, 1.0f },
+        { 0.0f, 1.0f, 1.0f }
+    };
+    sgl_vector pl_p0 = { 0.0f, 0.0f, 2.0f };
+    sgl_vector pl_p1 = { 1.0f, 0.0f, 2.0f };
+    sgl_vector pl_p2 = { 0.0f, 1.0f, 2.0f };
+    sgl_vector pl_n = { 0.0f, 0.0f, -1.0f };
+    sgl_2d_vec pl_uv = { 0.0f, 0.0f };
+    int face_ids[4] = { 0, 1, 2, 3 };
     sgl_colour col = { 0.5f, 0.6f, 0.7f };
     sgl_vector dir = { 0.0f, 0.0f, -1.0f };
-    int dev, vp, cam, mesh, mat, light, lv;
+    int dev, vp, cam, mesh, mat, light, lv, sv_obj, cv_obj;
     int e_first = 0, e_last = 0;
     sgl_win_versions *wv;
     sgl_versions *sv;
     int strip_ext[2] = { 0, 64 };
     int n_v = 0;
     sgl_texture_mem_info tinfo;
+    pb_method_entry_t log[1024];
+    size_t log_n;
+    uint32_t pass_seq[8];
+    size_t pass_n = 0u;
+    uint32_t begin_draw_quad = 0u;
+    uint32_t val = 0u;
+    size_t i;
 
     nv9x_config_init_defaults(&cfg);
     assert(nv9x_pvr_ctx_init(&ctx, &cfg, NV9X_SM_ARCH_GA102) == 0);
@@ -761,15 +868,46 @@ static void test_retained_mode_and_sgltri_primitives(void)
     assert(light > 0);
     lv = sgl_create_light_volume(TRUE, TRUE, light);
     assert(lv > 0);
+    /* Retained-mode shadow volume (bLightVol=FALSE) -> must route to Pass 4. */
+    sv_obj = sgl_create_light_volume(TRUE, FALSE, light);
+    assert(sv_obj > 0);
+    sgl_add_plane(pl_p0, pl_p1, pl_p2, FALSE, pl_n, pl_n, pl_n, pl_uv, pl_uv, pl_uv);
+    /* Normal convex -> must stay in Pass 0 (opaque), NOT Pass 4. */
+    cv_obj = sgl_create_convex(TRUE);
+    assert(cv_obj > 0);
+    sgl_add_plane(pl_p0, pl_p1, pl_p2, FALSE, pl_n, pl_n, pl_n, pl_uv, pl_uv, pl_uv);
+
+    /* 4-vertex quad mesh face -> must emit 2 triangles (6 vertices). */
     mesh = sgl_create_mesh(TRUE);
     assert(mesh > 0);
-    sgl_add_vertices(3, verts, NULL, NULL);
-    sgl_add_face(3, face_ids);
+    sgl_add_vertices(4, verts, NULL, NULL);
+    sgl_add_face(4, face_ids);
     n_v = sgl_num_vertices();
-    assert(n_v == 3);
+    assert(n_v == 4);
     assert(sgl_num_faces() == 1);
     sgl_render(vp, cam, TRUE);
     assert(ctx.frame_count == 1u);
+
+    log_n = decode_pb(ctx.pb_buf, ctx.pb.count_dwords, log, 1024u);
+    for (i = 0u; i < log_n; ++i) {
+        if (log[i].subc == NV9X_SUBC_3D && log[i].method == NV9X_PVR_METH_PASS_BEGIN) {
+            assert(pass_n < 8u);
+            pass_seq[pass_n++] = log[i].value;
+        }
+        if (log[i].subc == NV9X_SUBC_3D && log[i].method == NV9X_PVR_METH_BEGIN_DRAW &&
+            begin_draw_quad == 0u) {
+            begin_draw_quad = log[i].value;
+        }
+    }
+    assert(pass_n == 3u);
+    assert(pass_seq[0] == NV9X_PVR_PASS_ORDER_OPAQUE);     /* 4-vert quad mesh */
+    assert(pass_seq[1] == NV9X_PVR_PASS_ORDER_OPAQUE);     /* normal convex */
+    assert(pass_seq[2] == NV9X_PVR_PASS_ORDER_SHADOW_VOL); /* shadow volume */
+    assert((begin_draw_quad >> 8) == 6u);
+    assert(find_method_val(log, log_n, NV9X_SUBC_3D, NV9X_PVR_METH_STENCIL_TWOSIDED, &val));
+    assert(val == 1u);
+    assert(find_method_val(log, log_n, NV9X_SUBC_3D, NV9X_PVR_METH_SHADOW_RESOLVE, &val));
+    assert(val == f32_bits(0.5f));
 
     /* Direct quads, sprites, points, lines, renderstrip, isrendercomplete. */
     memset(v, 0, sizeof(v));

@@ -607,6 +607,33 @@ static int pvr_emit_batch(nv9x_pvr_ctx_t *ctx, const nv9x_pvr_batch_t *b)
     return 0;
 }
 
+static uint32_t pvr_bpp_to_bytes(uint8_t bpp)
+{
+    switch (bpp) {
+    case 8u:
+        return 1u;
+    case 15u:
+    case 16u:
+        return 2u;
+    case 24u:
+        return 3u;
+    case 32u:
+        return 4u;
+    default:
+        return 0u;
+    }
+}
+
+static void pvr_finish_frame_state(nv9x_pvr_ctx_t *ctx, int failed)
+{
+    ctx->batch_count = 0u;
+    ctx->vert_count = 0u;
+    ctx->in_frame = 0u;
+    if (ctx->address_mode != 0u && ctx->addr_status_ptr != NULL) {
+        *ctx->addr_status_ptr = (failed != 0) ? NV9X_PVR_STATUS_ERROR : 0u;
+    }
+}
+
 int nv9x_pvr_submit_frame(nv9x_pvr_ctx_t *ctx)
 {
     uint32_t cls_3d;
@@ -629,6 +656,8 @@ int nv9x_pvr_submit_frame(nv9x_pvr_ctx_t *ctx)
 
     rc = pvr_ensure_pb_space(ctx, 128u);
     if (rc != 0) {
+        nv9x_pvr_set_error(ctx, sgl_err_no_mem);
+        pvr_finish_frame_state(ctx, 1);
         return rc;
     }
 
@@ -686,6 +715,8 @@ int nv9x_pvr_submit_frame(nv9x_pvr_ctx_t *ctx)
     if (ctx->batch_count > 0u) {
         order = (uint32_t *)malloc((size_t)ctx->batch_count * sizeof(uint32_t));
         if (order == NULL) {
+            nv9x_pvr_set_error(ctx, sgl_err_no_mem);
+            pvr_finish_frame_state(ctx, 1);
             return -ENOMEM;
         }
         for (p = 0u; p <= NV9X_PVR_PASS_ORDER_SHADOW_VOL; ++p) {
@@ -714,6 +745,8 @@ int nv9x_pvr_submit_frame(nv9x_pvr_ctx_t *ctx)
             rc = pvr_emit_batch(ctx, &ctx->batches[order[i]]);
             if (rc != 0) {
                 free(order);
+                nv9x_pvr_set_error(ctx, sgl_err_no_mem);
+                pvr_finish_frame_state(ctx, 1);
                 return rc;
             }
         }
@@ -728,13 +761,34 @@ int nv9x_pvr_submit_frame(nv9x_pvr_ctx_t *ctx)
         }
         if (ctx->addr_params.pMem != NULL) {
             uint64_t dst_addr = (uint64_t)(uintptr_t)ctx->addr_params.pMem;
-            uint32_t bpp_bytes = (ctx->addr_params.bBitsPerPixel >= 24u) ? 4u : 2u;
-            uint32_t line_len = ctx->width * bpp_bytes;
-            uint32_t pitch_out = (ctx->addr_params.wStride > 0u)
+            uint32_t bpp_bytes = pvr_bpp_to_bytes(ctx->addr_params.bBitsPerPixel);
+            uint32_t line_len;
+            uint32_t pitch_out;
+
+            if (bpp_bytes == 0u) {
+                nv9x_pvr_set_error(ctx, sgl_err_pixel_format_not_supported);
+                pvr_finish_frame_state(ctx, 1);
+                return -EINVAL;
+            }
+            if (ctx->width == 0u || ctx->height == 0u ||
+                ctx->width > UINT32_MAX / bpp_bytes) {
+                nv9x_pvr_set_error(ctx, sgl_err_bad_parameter);
+                pvr_finish_frame_state(ctx, 1);
+                return -EINVAL;
+            }
+            line_len = ctx->width * bpp_bytes;
+            pitch_out = (ctx->addr_params.wStride > 0u)
                 ? (uint32_t)ctx->addr_params.wStride : line_len;
+            if (pitch_out < line_len) {
+                nv9x_pvr_set_error(ctx, sgl_err_bad_parameter);
+                pvr_finish_frame_state(ctx, 1);
+                return -EINVAL;
+            }
 
             rc = pvr_ensure_pb_space(ctx, 32u);
             if (rc != 0) {
+                nv9x_pvr_set_error(ctx, sgl_err_no_mem);
+                pvr_finish_frame_state(ctx, 1);
                 return rc;
             }
             (void)nv9x_pb_emit_1(&ctx->pb, NV9X_SUBC_CE,
@@ -760,9 +814,6 @@ int nv9x_pvr_submit_frame(nv9x_pvr_ctx_t *ctx)
             ctx->ce_readback_class = NV9X_CLS_CE;
             ctx->ce_readback_count += 1u;
         }
-        if (ctx->addr_status_ptr != NULL) {
-            *ctx->addr_status_ptr = 0u; /* render complete */
-        }
     }
 
     if (ctx->ioctl_fn != NULL) {
@@ -777,6 +828,7 @@ int nv9x_pvr_submit_frame(nv9x_pvr_ctx_t *ctx)
                            &req, (uint32_t)sizeof(req), &bytes_ret);
         if (rc != 0) {
             nv9x_pvr_set_error(ctx, sgl_err_failed_init);
+            pvr_finish_frame_state(ctx, 1);
             return rc;
         }
     }
@@ -786,8 +838,7 @@ int nv9x_pvr_submit_frame(nv9x_pvr_ctx_t *ctx)
     }
 
     ctx->frame_count += 1u;
-    ctx->batch_count = 0u;
-    ctx->vert_count = 0u;
-    ctx->in_frame = 0u;
+    /* Signal render complete (0) only after ioctl_fn succeeds. */
+    pvr_finish_frame_state(ctx, 0);
     return 0;
 }

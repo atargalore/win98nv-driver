@@ -421,6 +421,40 @@ typedef enum {
 
 #pragma pack(pop)
 
+/*
+ * Upstream MIT powervr-graphics/PowerVR-Series1 Source/sgl.h wraps all public
+ * structs (including CALLBACK_SURFACE_PARAMS, CALLBACK_ADDRESS_PARAMS,
+ * sgl_intermediate_map, and sgl_tex_callback_struct) in `#pragma pack(1)`
+ * (line 80) through `#pragma pack()` (line 987) for all non-MIDAS_ARCADE builds.
+ */
+NV9X_STATIC_ASSERT(
+    offsetof(CALLBACK_SURFACE_PARAMS, dwStride) == (3u * sizeof(void *) + 2u),
+    "CALLBACK_SURFACE_PARAMS.dwStride must be packed (offset 14 on Win32)");
+NV9X_STATIC_ASSERT(
+    sizeof(CALLBACK_SURFACE_PARAMS) == (3u * sizeof(void *) + 10u),
+    "CALLBACK_SURFACE_PARAMS must be packed (22 bytes on Win32)");
+NV9X_STATIC_ASSERT(
+    offsetof(CALLBACK_ADDRESS_PARAMS, bBitsPerPixel) == (sizeof(void *) + 2u),
+    "CALLBACK_ADDRESS_PARAMS.bBitsPerPixel must be packed (offset 6 on Win32)");
+NV9X_STATIC_ASSERT(
+    sizeof(CALLBACK_ADDRESS_PARAMS) == (sizeof(void *) + 3u),
+    "CALLBACK_ADDRESS_PARAMS must be packed (7 bytes on Win32)");
+NV9X_STATIC_ASSERT(
+    offsetof(sgl_intermediate_map, pixels) == 12u,
+    "sgl_intermediate_map.pixels must be at offset 12");
+NV9X_STATIC_ASSERT(
+    sizeof(sgl_intermediate_map) == (12u + sizeof(void *)),
+    "sgl_intermediate_map must be packed (16 bytes on Win32)");
+NV9X_STATIC_ASSERT(
+    offsetof(sgl_tex_callback_struct, loaded) == (4u + sizeof(long)),
+    "sgl_tex_callback_struct.loaded must be packed (offset 8 on Win32)");
+NV9X_STATIC_ASSERT(
+    sizeof(sgl_tex_callback_struct) == (20u + sizeof(long)),
+    "sgl_tex_callback_struct must be packed (24 bytes on Win32)");
+
+#define SGL_STATUS_RENDER_BUSY           1u
+#define NV9X_PVR_STATUS_ERROR            0x80000000u /* busy bit 0 cleared */
+
 /* NV9X PowerVR backend pass ordering (strictly 1..4). */
 #define NV9X_PVR_PASS_ORDER_OPAQUE       0u
 #define NV9X_PVR_PASS_ORDER_PUNCHTHROUGH 1u
