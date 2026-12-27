@@ -1072,24 +1072,48 @@ uint32_t nv9x_dd_create_surface(nv9x_dd_ctx_t *ctx,
     return NV9X_DD_OK;
 }
 
+static void dd_release_bounce_bo(nv9x_dd_ctx_t *ctx, nv9x_dd_surface_t *surf)
+{
+    nv9x_bo_free_req_t freq;
+
+    if (surf->bounce_bo_handle == 0u) {
+        return;
+    }
+    memset(&freq, 0, sizeof(freq));
+    freq.handle = surf->bounce_bo_handle;
+    (void)nv9x_dd32_ioctl(ctx->pid, NV9X_IOCTL_BO_UNMAP,
+                          &freq, (uint32_t)sizeof(freq), NULL, 0u, NULL);
+    (void)nv9x_dd32_ioctl(ctx->pid, NV9X_IOCTL_BO_FREE,
+                          &freq, (uint32_t)sizeof(freq), NULL, 0u, NULL);
+    surf->bounce_bo_handle = 0u;
+    surf->bounce_gpu_va = 0ULL;
+    surf->bounce_vram_off = 0ULL;
+    surf->bounce_size = 0ULL;
+    surf->bounce_cpu_ptr = 0ULL;
+    surf->bounce_readback_pending = 0u;
+    surf->bounce_upload_pending = 0u;
+}
+
 uint32_t nv9x_dd_destroy_surface(nv9x_dd_ctx_t *ctx,
                                  nv9x_dd_surface_t *surf,
                                  uint32_t *out_ddhal_rc)
 {
     nv9x_bo_free_req_t freq;
+    int sync_rc;
 
     set_handled(out_ddhal_rc);
     if (ctx == NULL || surf == NULL || surf->in_use == 0u) {
         return NV9X_DDERR_INVALIDOBJECT;
     }
 
+    /* Fail closed rather than freeing surf/bounce BOs under an in-flight DMA. */
+    sync_rc = dd_sync_surface_fence(ctx, surf, 0u);
+    if (sync_rc != 0) {
+        return (sync_rc > 0) ? NV9X_DDERR_WASSTILLDRAWING : NV9X_DDERR_GENERIC;
+    }
+
     if (surf->bounce_bo_handle != 0u) {
-        memset(&freq, 0, sizeof(freq));
-        freq.handle = surf->bounce_bo_handle;
-        (void)nv9x_dd32_ioctl(ctx->pid, NV9X_IOCTL_BO_UNMAP,
-                              &freq, (uint32_t)sizeof(freq), NULL, 0u, NULL);
-        (void)nv9x_dd32_ioctl(ctx->pid, NV9X_IOCTL_BO_FREE,
-                              &freq, (uint32_t)sizeof(freq), NULL, 0u, NULL);
+        dd_release_bounce_bo(ctx, surf);
     }
 
     if (surf->bo_handle != 0u) {
@@ -1135,80 +1159,108 @@ uint32_t nv9x_dd_lock(nv9x_dd_ctx_t *ctx, nv9x_dd_surface_t *surf,
 
     if (surf->in_high_vram != 0u) {
         if (surf->lock_count == 0u) {
-            nv9x_bo_alloc_req_t alloc;
-            nv9x_bo_map_req_t mreq;
-            nv9x_bo_free_req_t freq;
-            int rc;
-
-            memset(&alloc, 0, sizeof(alloc));
-            alloc.heap = NV9X_HEAP_BAR1_LOCKABLE;
-            alloc.size = surf->byte_size;
-            alloc.align = 4096u;
-            rc = nv9x_dd32_ioctl(ctx->pid, NV9X_IOCTL_BO_ALLOC,
-                                 &alloc, (uint32_t)sizeof(alloc),
-                                 &alloc, (uint32_t)sizeof(alloc), &ret_bytes);
-            if (rc != 0) {
-                return NV9X_DDERR_OUTOFVIDEOMEMORY;
+            /* Prior deferred upload completed during sync_surface_fence; release now. */
+            if (surf->bounce_bo_handle != 0u && surf->bounce_upload_pending != 0u) {
+                dd_release_bounce_bo(ctx, surf);
             }
 
-            memset(&mreq, 0, sizeof(mreq));
-            mreq.handle = alloc.handle;
-            rc = nv9x_dd32_ioctl(ctx->pid, NV9X_IOCTL_BO_MAP,
-                                 &mreq, (uint32_t)sizeof(mreq),
-                                 &mreq, (uint32_t)sizeof(mreq), &ret_bytes);
-            if (rc != 0) {
-                memset(&freq, 0, sizeof(freq));
-                freq.handle = alloc.handle;
-                (void)nv9x_dd32_ioctl(ctx->pid, NV9X_IOCTL_BO_FREE,
-                                      &freq, (uint32_t)sizeof(freq), NULL, 0u, NULL);
-                return NV9X_DDERR_GENERIC;
-            }
+            if (surf->bounce_bo_handle != 0u && surf->bounce_readback_pending != 0u) {
+                /*
+                 * A prior Lock submitted a 0xC7B5 readback that returned busy/error
+                 * and kept the bounce BO attached. Now that last_dma_fence signaled,
+                 * reuse the already-read-back bounce buffer without a second copy.
+                 */
+                surf->bounce_readback_pending = 0u;
+                surf->lock_flags = flags;
+            } else {
+                nv9x_bo_alloc_req_t alloc;
+                nv9x_bo_map_req_t mreq;
+                nv9x_bo_free_req_t freq;
+                int rc;
 
-            /*
-             * Bounce-buffer readback policy:
-             *   READONLY -> readback YES, upload NO
-             *   WRITEONLY -> readback NO, upload YES
-             *   R/W + DISCARDCONTENTS -> readback NO, upload YES
-             *   R/W (no DISCARD) -> readback YES, upload YES
-             */
-            if ((flags & NV9X_DDLOCK_WRITEONLY) == 0u &&
-                (flags & NV9X_DDLOCK_DISCARDCONTENTS) == 0u) {
-                uint64_t dma_fence = 0ULL;
-                int dma_sync_rc;
+                memset(&alloc, 0, sizeof(alloc));
+                alloc.heap = NV9X_HEAP_BAR1_LOCKABLE;
+                alloc.size = surf->byte_size;
+                alloc.align = 4096u;
+                rc = nv9x_dd32_ioctl(ctx->pid, NV9X_IOCTL_BO_ALLOC,
+                                     &alloc, (uint32_t)sizeof(alloc),
+                                     &alloc, (uint32_t)sizeof(alloc), &ret_bytes);
+                if (rc != 0) {
+                    return NV9X_DDERR_OUTOFVIDEOMEMORY;
+                }
 
-                rc = dd_emit_ce_copy(ctx,
-                                     surf->bo_handle, surf->gpu_va, 0ULL,
-                                     alloc.handle, mreq.gpu_va, 0ULL,
-                                     surf->byte_size, &dma_fence);
+                memset(&mreq, 0, sizeof(mreq));
+                mreq.handle = alloc.handle;
+                rc = nv9x_dd32_ioctl(ctx->pid, NV9X_IOCTL_BO_MAP,
+                                     &mreq, (uint32_t)sizeof(mreq),
+                                     &mreq, (uint32_t)sizeof(mreq), &ret_bytes);
                 if (rc != 0) {
                     memset(&freq, 0, sizeof(freq));
                     freq.handle = alloc.handle;
-                    (void)nv9x_dd32_ioctl(ctx->pid, NV9X_IOCTL_BO_UNMAP,
-                                          &freq, (uint32_t)sizeof(freq), NULL, 0u, NULL);
                     (void)nv9x_dd32_ioctl(ctx->pid, NV9X_IOCTL_BO_FREE,
                                           &freq, (uint32_t)sizeof(freq), NULL, 0u, NULL);
                     return NV9X_DDERR_GENERIC;
                 }
-                surf->last_dma_fence = dma_fence;
-                dma_sync_rc = dd_sync_dma_fence(ctx, surf, donotwait);
-                if (dma_sync_rc != 0) {
-                    memset(&freq, 0, sizeof(freq));
-                    freq.handle = alloc.handle;
-                    (void)nv9x_dd32_ioctl(ctx->pid, NV9X_IOCTL_BO_UNMAP,
-                                          &freq, (uint32_t)sizeof(freq), NULL, 0u, NULL);
-                    (void)nv9x_dd32_ioctl(ctx->pid, NV9X_IOCTL_BO_FREE,
-                                          &freq, (uint32_t)sizeof(freq), NULL, 0u, NULL);
-                    return (dma_sync_rc > 0) ? NV9X_DDERR_WASSTILLDRAWING
-                                             : NV9X_DDERR_GENERIC;
+
+                /*
+                 * Bounce-buffer readback policy:
+                 *   READONLY -> readback YES, upload NO
+                 *   WRITEONLY -> readback NO, upload YES
+                 *   R/W + DISCARDCONTENTS -> readback NO, upload YES
+                 *   R/W (no DISCARD) -> readback YES, upload YES
+                 */
+                if ((flags & NV9X_DDLOCK_WRITEONLY) == 0u &&
+                    (flags & NV9X_DDLOCK_DISCARDCONTENTS) == 0u) {
+                    uint64_t dma_fence = 0ULL;
+                    int dma_sync_rc;
+
+                    rc = dd_emit_ce_copy(ctx,
+                                         surf->bo_handle, surf->gpu_va, 0ULL,
+                                         alloc.handle, mreq.gpu_va, 0ULL,
+                                         surf->byte_size, &dma_fence);
+                    if (rc != 0) {
+                        /* Copy was not submitted; safe to release bounce BO now. */
+                        memset(&freq, 0, sizeof(freq));
+                        freq.handle = alloc.handle;
+                        (void)nv9x_dd32_ioctl(ctx->pid, NV9X_IOCTL_BO_UNMAP,
+                                              &freq, (uint32_t)sizeof(freq), NULL, 0u, NULL);
+                        (void)nv9x_dd32_ioctl(ctx->pid, NV9X_IOCTL_BO_FREE,
+                                              &freq, (uint32_t)sizeof(freq), NULL, 0u, NULL);
+                        return NV9X_DDERR_GENERIC;
+                    }
+
+                    /*
+                     * DMA is now in flight targeting alloc.handle. Attach it to
+                     * surf BEFORE waiting so a busy/error sync never unmaps or
+                     * frees the bounce BO under an active GPU DMA write.
+                     */
+                    surf->bounce_bo_handle = alloc.handle;
+                    surf->bounce_gpu_va = mreq.gpu_va;
+                    surf->bounce_vram_off = alloc.vram_off;
+                    surf->bounce_size = surf->byte_size;
+                    surf->bounce_cpu_ptr = mreq.cpu_ptr;
+                    surf->lock_flags = flags;
+                    surf->last_dma_fence = dma_fence;
+                    surf->bounce_readback_pending = 1u;
+                    surf->bounce_upload_pending = 0u;
+
+                    dma_sync_rc = dd_sync_dma_fence(ctx, surf, donotwait);
+                    if (dma_sync_rc != 0) {
+                        return (dma_sync_rc > 0) ? NV9X_DDERR_WASSTILLDRAWING
+                                                 : NV9X_DDERR_GENERIC;
+                    }
+                    surf->bounce_readback_pending = 0u;
+                } else {
+                    surf->bounce_bo_handle = alloc.handle;
+                    surf->bounce_gpu_va = mreq.gpu_va;
+                    surf->bounce_vram_off = alloc.vram_off;
+                    surf->bounce_size = surf->byte_size;
+                    surf->bounce_cpu_ptr = mreq.cpu_ptr;
+                    surf->lock_flags = flags;
+                    surf->bounce_readback_pending = 0u;
+                    surf->bounce_upload_pending = 0u;
                 }
             }
-
-            surf->bounce_bo_handle = alloc.handle;
-            surf->bounce_gpu_va = mreq.gpu_va;
-            surf->bounce_vram_off = alloc.vram_off;
-            surf->bounce_size = surf->byte_size;
-            surf->bounce_cpu_ptr = mreq.cpu_ptr;
-            surf->lock_flags = flags;
         }
         surf->lock_count += 1u;
         *out_ptr = (void *)(uintptr_t)surf->bounce_cpu_ptr;
@@ -1257,8 +1309,6 @@ uint32_t nv9x_dd_unlock(nv9x_dd_ctx_t *ctx, nv9x_dd_surface_t *surf,
     }
 
     if (surf->in_high_vram != 0u && surf->bounce_bo_handle != 0u) {
-        nv9x_bo_free_req_t freq;
-
         if ((surf->lock_flags & NV9X_DDLOCK_READONLY) == 0u) {
             uint64_t dma_fence = 0ULL;
             if (dd_emit_ce_copy(ctx,
@@ -1268,25 +1318,21 @@ uint32_t nv9x_dd_unlock(nv9x_dd_ctx_t *ctx, nv9x_dd_surface_t *surf,
                 ret_dd = NV9X_DDERR_GENERIC;
             } else {
                 surf->last_dma_fence = dma_fence;
+                surf->bounce_upload_pending = 1u;
             }
         }
 
-        /* Ensure any in-flight DMA copy reading/writing bounce_bo_handle completes before unmap/free. */
+        /*
+         * Ensure any in-flight DMA copy reading/writing bounce_bo_handle
+         * completes before unmap/free; if wait fails, fail closed keeping the
+         * bounce BO attached so it is never freed under an active DMA.
+         */
         if (surf->last_dma_fence != 0ULL && dd_sync_dma_fence(ctx, surf, 0u) != 0) {
-            ret_dd = NV9X_DDERR_GENERIC;
+            surf->lock_flags = 0u;
+            return NV9X_DDERR_GENERIC;
         }
 
-        memset(&freq, 0, sizeof(freq));
-        freq.handle = surf->bounce_bo_handle;
-        (void)nv9x_dd32_ioctl(ctx->pid, NV9X_IOCTL_BO_UNMAP,
-                              &freq, (uint32_t)sizeof(freq), NULL, 0u, NULL);
-        (void)nv9x_dd32_ioctl(ctx->pid, NV9X_IOCTL_BO_FREE,
-                              &freq, (uint32_t)sizeof(freq), NULL, 0u, NULL);
-        surf->bounce_bo_handle = 0u;
-        surf->bounce_gpu_va = 0ULL;
-        surf->bounce_vram_off = 0ULL;
-        surf->bounce_size = 0ULL;
-        surf->bounce_cpu_ptr = 0ULL;
+        dd_release_bounce_bo(ctx, surf);
     } else if (surf->bo_handle != 0u) {
         nv9x_bo_free_req_t freq;
         memset(&freq, 0, sizeof(freq));
@@ -1363,6 +1409,14 @@ uint32_t nv9x_dd_blt(nv9x_dd_ctx_t *ctx, const nv9x_dd_blt_params_t *params,
             if (sync_rc != 0) {
                 return (sync_rc > 0) ? NV9X_DDERR_WASSTILLDRAWING : NV9X_DDERR_GENERIC;
             }
+            if (src->bounce_bo_handle != 0u && src->lock_count == 0u &&
+                src->bounce_upload_pending != 0u) {
+                dd_release_bounce_bo(ctx, src);
+            }
+        }
+        /* Overwriting dst invalidates any cached idle readback bounce buffer. */
+        if (dst->bounce_bo_handle != 0u && dst->lock_count == 0u) {
+            dd_release_bounce_bo(ctx, dst);
         }
     }
 

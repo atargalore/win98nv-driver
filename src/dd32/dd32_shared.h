@@ -310,6 +310,9 @@ typedef struct nv9x_dd_surface {
     uint8_t  has_dst_ckey;
     uint8_t  in_high_vram;
     uint8_t  overlay_visible;
+    uint8_t  bounce_readback_pending;
+    uint8_t  bounce_upload_pending;
+    uint8_t  pad_bounce[2];
 } nv9x_dd_surface_t;
 
 typedef struct nv9x_dd_blt_params {

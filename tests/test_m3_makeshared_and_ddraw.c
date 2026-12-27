@@ -373,6 +373,7 @@ typedef struct mock_pid_transport {
     uint32_t       wait_vblank_ioctls;
     uint32_t       dead_pid;
     uint32_t       dma_wait_busy_once;
+    uint32_t       dma_wait_err_once;
     uint32_t       last_closed_pid;
     uint64_t       last_waited_dma_fence;
     uintptr_t      last_ioctl_handle;
@@ -427,6 +428,10 @@ static int mock_wait_dma_fence(void *user_ctx, uint32_t pid,
     t->wait_dma_calls += 1u;
     t->last_waited_dma_fence = fence;
     mock_log_ev(t, MOCK_EV_DMA_WAIT);
+    if (t->dma_wait_err_once != 0u) {
+        t->dma_wait_err_once = 0u;
+        return -1; /* hard error */
+    }
     if (donotwait != 0u && t->dma_wait_busy_once != 0u) {
         t->dma_wait_busy_once = 0u;
         return 1; /* busy */
@@ -863,18 +868,66 @@ static void test_ddraw_vram_cap_never_sets_sign_bit(void)
            tr.ev_log[1] == MOCK_EV_BO_FREE);
     assert(tex->bounce_bo_handle == 0u);
 
-    /* DONOTWAIT Lock while readback DMA fence is busy returns WASSTILLDRAWING and rolls back bounce BO. */
-    tr.dma_wait_busy_once = 1u;
-    tr.ev_count = 0u;
-    assert(nv9x_dd_lock(ctx, tex, NV9X_DDLOCK_READONLY | NV9X_DDLOCK_DONOTWAIT,
-                        &ptr, &pitch, &ddhal_rc) == NV9X_DDERR_WASSTILLDRAWING);
-    assert(tex->bounce_bo_handle == 0u && tex->lock_count == 0u);
-    assert(tr.ev_count == 4u &&
-           tr.ev_log[0] == MOCK_EV_DMA_COPY &&
-           tr.ev_log[1] == MOCK_EV_DMA_WAIT &&
-           tr.ev_log[2] == MOCK_EV_BO_UNMAP &&
-           tr.ev_log[3] == MOCK_EV_BO_FREE);
-    tex->last_dma_fence = 0ULL;
+    /* DONOTWAIT Lock while readback DMA fence is busy keeps bounce BO alive (no UAF). */
+    {
+        uint32_t saved_bounce_bo;
+        uint64_t saved_bounce_ptr;
+        uint32_t copy_before = tr.dma_copy_ioctls;
+
+        tr.dma_wait_busy_once = 1u;
+        tr.ev_count = 0u;
+        assert(nv9x_dd_lock(ctx, tex, NV9X_DDLOCK_READONLY | NV9X_DDLOCK_DONOTWAIT,
+                            &ptr, &pitch, &ddhal_rc) == NV9X_DDERR_WASSTILLDRAWING);
+        assert(tex->bounce_bo_handle != 0u && tex->bounce_readback_pending == 1u &&
+               tex->lock_count == 0u && tex->last_dma_fence != 0ULL);
+        assert(tr.ev_count == 2u &&
+               tr.ev_log[0] == MOCK_EV_DMA_COPY &&
+               tr.ev_log[1] == MOCK_EV_DMA_WAIT);
+        saved_bounce_bo = tex->bounce_bo_handle;
+        saved_bounce_ptr = tex->bounce_cpu_ptr;
+
+        /* Retrying Lock once fence signals reuses cached bounce BO with zero second DMA copy. */
+        tr.ev_count = 0u;
+        ptr = NULL;
+        assert(nv9x_dd_lock(ctx, tex, NV9X_DDLOCK_READONLY | NV9X_DDLOCK_DONOTWAIT,
+                            &ptr, &pitch, &ddhal_rc) == NV9X_DD_OK);
+        assert(tr.dma_copy_ioctls == copy_before + 1u);
+        assert(tex->bounce_bo_handle == saved_bounce_bo);
+        assert(tex->bounce_readback_pending == 0u);
+        assert((uintptr_t)ptr == (uintptr_t)saved_bounce_ptr);
+        assert(tr.ev_count == 1u && tr.ev_log[0] == MOCK_EV_DMA_WAIT);
+        assert(tex->last_dma_fence == 0ULL);
+        assert(nv9x_dd_unlock(ctx, tex, &ddhal_rc) == NV9X_DD_OK);
+        assert(tex->bounce_bo_handle == 0u);
+    }
+
+    /* Fail-closed Unlock when upload DMA wait fails: bounce BO stays attached until next Lock syncs. */
+    {
+        uint32_t old_bounce_bo;
+        assert(nv9x_dd_lock(ctx, tex, NV9X_DDLOCK_WRITEONLY, &ptr, &pitch, &ddhal_rc) == NV9X_DD_OK);
+        old_bounce_bo = tex->bounce_bo_handle;
+        assert(old_bounce_bo != 0u);
+        tr.dma_wait_err_once = 1u;
+        tr.ev_count = 0u;
+        assert(nv9x_dd_unlock(ctx, tex, &ddhal_rc) == NV9X_DDERR_GENERIC);
+        assert(tex->bounce_bo_handle == old_bounce_bo &&
+               tex->bounce_upload_pending == 1u &&
+               tex->last_dma_fence != 0ULL);
+        assert(tr.ev_count == 2u &&
+               tr.ev_log[0] == MOCK_EV_DMA_COPY &&
+               tr.ev_log[1] == MOCK_EV_DMA_WAIT);
+
+        /* Subsequent Lock waits on prior upload fence, releases old BO cleanly, and proceeds. */
+        tr.ev_count = 0u;
+        assert(nv9x_dd_lock(ctx, tex, NV9X_DDLOCK_WRITEONLY, &ptr, &pitch, &ddhal_rc) == NV9X_DD_OK);
+        assert(tex->bounce_upload_pending == 0u);
+        assert(tr.ev_count >= 3u &&
+               tr.ev_log[0] == MOCK_EV_DMA_WAIT &&
+               tr.ev_log[1] == MOCK_EV_BO_UNMAP &&
+               tr.ev_log[2] == MOCK_EV_BO_FREE);
+        assert(nv9x_dd_unlock(ctx, tex, &ddhal_rc) == NV9X_DD_OK);
+        assert(tex->bounce_bo_handle == 0u);
+    }
 
     /* R/W non-DISCARD Lock reads back AND Unlock uploads (both synchronized). */
     dma_before = tr.dma_copy_ioctls;
