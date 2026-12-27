@@ -22,3 +22,9 @@ gsp_tu10x.bin
 .bashrc
 .profile
 .gitconfig
+
+# Compiler listing files and Python bytecode caches
+*.lst
+*.err
+__pycache__/
+*.pyc
