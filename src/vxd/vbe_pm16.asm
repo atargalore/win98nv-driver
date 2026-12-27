@@ -5,7 +5,15 @@
 ;   - ELF64 object (nasm -f elf64 -DNV9X_ELF64) linked into host CTest test_m2_vbe30
 ;
 ; All offsets in the 8-byte header are relative to nv9x_vbe_pm_table_blob.
-; The machine code body is strictly position-independent (zero relocations).
+; The machine code body is strictly position-independent (zero relocations) and
+; uses byte-wide trapped virtual VBE ports 0x01CE (index) / 0x01CF (data):
+;   0x05 BANK_LO      - bits [7:0]   of 16-bit 64 KB Window A bank index
+;   0x06 BANK_HI      - bits [15:8]  of bank index (commits bank)
+;   0x07 START_B0     - bits [7:0]   of 32-bit display start address
+;   0x08 START_B1     - bits [15:8]  of 32-bit display start address
+;   0x09 START_B2     - bits [23:16] of 32-bit display start address
+;   0x0A START_B3     - bits [31:24] of 32-bit display start address
+;   0x0B START_COMMIT - commits full 32-bit start address (bit 7 = wait retrace)
 
 %ifdef NV9X_OMF
 segment CONST2 public align=4 class=DATA use32
@@ -34,16 +42,23 @@ vbe_pm_table_start:
 vbe_pm_set_window:
     test    bx, bx
     jnz     .fail
-    push    dx
-    mov     ax, dx
-    mov     dx, 01CEh                   ; VBE DISPI index register
-    push    ax
-    mov     ax, 0005h                   ; VBE_DISPI_INDEX_BANK
-    out     dx, ax
-    pop     ax
-    mov     dx, 01CFh                   ; VBE DISPI data register
-    out     dx, ax
-    pop     dx
+    push    ebx
+    push    edx
+    mov     bx, dx                      ; BL = bank bits [7:0], BH = [15:8]
+    mov     dx, 01CEh                   ; Virtual VBE index port
+    mov     al, 05h                     ; NV9X_VBE_IO_INDEX_BANK_LO
+    out     dx, al
+    mov     dx, 01CFh                   ; Virtual VBE data port
+    mov     al, bl
+    out     dx, al
+    mov     dx, 01CEh
+    mov     al, 06h                     ; NV9X_VBE_IO_INDEX_BANK_HI (commit)
+    out     dx, al
+    mov     dx, 01CFh
+    mov     al, bh
+    out     dx, al
+    pop     edx
+    pop     ebx
     mov     ax, 004Fh
     ret
 .fail:
@@ -53,14 +68,20 @@ vbe_pm_set_window:
 ;------------------------------------------------------------------------------
 ; SetDisplayStart (VBE 2.0/3.0 PM entry)
 ;   In:  BL = 00h (immediate) or 80h (wait vertical retrace)
-;        CX = bits [15:0] of display start address
-;        DX = bits [31:16] of display start address
+;        CX = bits [15:0]  of 32-bit display start address
+;        DX = bits [31:16] of 32-bit display start address
 ;   Out: AX = 004Fh
 ;------------------------------------------------------------------------------
 vbe_pm_set_display_start:
-    test    bl, 80h
-    jz      .write_crtc
-    push    dx
+    push    ebx
+    push    ecx
+    push    edx
+    mov     eax, ebx                    ; AL = flags (bit 7 = vsync)
+    mov     ah, dl                      ; AH = start bits [23:16]
+    mov     bl, dh                      ; BL = start bits [31:24]
+    push    eax
+    test    al, 80h
+    jz      .write_start
     mov     dx, 03DAh                   ; Input Status Register 1
 .wait_end:
     in      al, dx
@@ -70,17 +91,42 @@ vbe_pm_set_display_start:
     in      al, dx
     test    al, 08h
     jz      .wait_start
-    pop     dx
-.write_crtc:
-    push    dx
-    mov     dx, 03D4h                   ; CRTC index register
-    mov     al, 0Ch                     ; Start Address High
-    mov     ah, ch
-    out     dx, ax
-    mov     al, 0Dh                     ; Start Address Low
-    mov     ah, cl
-    out     dx, ax
-    pop     dx
+.write_start:
+    pop     eax                         ; AL = flags, AH = bits [23:16]
+    mov     bh, al                      ; BH = flags, BL = bits [31:24]
+    mov     dx, 01CEh
+    mov     al, 07h                     ; NV9X_VBE_IO_INDEX_START_B0
+    out     dx, al
+    mov     dx, 01CFh
+    mov     al, cl                      ; bits [7:0]
+    out     dx, al
+    mov     dx, 01CEh
+    mov     al, 08h                     ; NV9X_VBE_IO_INDEX_START_B1
+    out     dx, al
+    mov     dx, 01CFh
+    mov     al, ch                      ; bits [15:8]
+    out     dx, al
+    mov     dx, 01CEh
+    mov     al, 09h                     ; NV9X_VBE_IO_INDEX_START_B2
+    out     dx, al
+    mov     dx, 01CFh
+    mov     al, ah                      ; bits [23:16]
+    out     dx, al
+    mov     dx, 01CEh
+    mov     al, 0Ah                     ; NV9X_VBE_IO_INDEX_START_B3
+    out     dx, al
+    mov     dx, 01CFh
+    mov     al, bl                      ; bits [31:24]
+    out     dx, al
+    mov     dx, 01CEh
+    mov     al, 0Bh                     ; NV9X_VBE_IO_INDEX_START_COMMIT
+    out     dx, al
+    mov     dx, 01CFh
+    mov     al, bh                      ; flags (bit 7 = vsync)
+    out     dx, al
+    pop     edx
+    pop     ecx
+    pop     ebx
     mov     ax, 004Fh
     ret
 

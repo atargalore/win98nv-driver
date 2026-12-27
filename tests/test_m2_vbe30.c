@@ -130,6 +130,8 @@ static void teardown_mock(nv9x_device_t *dev, nv9x_mock_hw_t *hw, uint8_t *fw)
 {
     nv9x_vbe_bind_buffer(dev, NULL, 0u);
     assert(nv9x_vxd_system_exit(dev) == 0);
+    assert(dev->dos == NULL);
+    assert(dev->vbe == NULL);
     nv9x_gsp_destroy(dev);
     nv9x_mm_destroy(dev);
     free(fw);
@@ -709,6 +711,385 @@ static void test_4f0a_pm_table_and_4f0b_native_refresh(void)
     teardown_mock(&dev, hw, fw);
 }
 
+static uint32_t pm_get_r8(const uint32_t regs[8], uint32_t r)
+{
+    if (r < 4u) {
+        return regs[r] & 0xFFu;
+    }
+    return (regs[r - 4u] >> 8) & 0xFFu;
+}
+
+static void pm_set_r8(uint32_t regs[8], uint32_t r, uint8_t v)
+{
+    if (r < 4u) {
+        regs[r] = (regs[r] & 0xFFFFFF00u) | (uint32_t)v;
+    } else {
+        regs[r - 4u] = (regs[r - 4u] & 0xFFFF00FFu) | ((uint32_t)v << 8);
+    }
+}
+
+static void exec_vbe_pm_stub(nv9x_device_t *dev, const uint8_t *blob,
+                             uint32_t blob_len, uint32_t entry_off,
+                             nv9x_x86_regs_t *io_regs)
+{
+    uint32_t regs[8];
+    uint32_t stack[16];
+    int sp = 0;
+    int zf = 0;
+    uint32_t pc = entry_off;
+    uint32_t steps = 0u;
+    uint32_t retrace_seq = 0u;
+
+    regs[0] = io_regs->eax;
+    regs[1] = io_regs->ecx;
+    regs[2] = io_regs->edx;
+    regs[3] = io_regs->ebx;
+    regs[4] = 0u;
+    regs[5] = 0u;
+    regs[6] = io_regs->esi;
+    regs[7] = io_regs->edi;
+
+    while (steps < 256u) {
+        int op16 = 0;
+        uint8_t op;
+
+        assert(pc < blob_len);
+        op = blob[pc++];
+        if (op == 0x66u) {
+            op16 = 1;
+            assert(pc < blob_len);
+            op = blob[pc++];
+        }
+
+        if (op >= 0x50u && op <= 0x57u) {
+            assert(sp < 16);
+            stack[sp++] = regs[op - 0x50u];
+        } else if (op >= 0x58u && op <= 0x5Fu) {
+            assert(sp > 0);
+            regs[op - 0x58u] = stack[--sp];
+        } else if (op == 0x85u) {
+            uint8_t modrm = blob[pc++];
+            uint32_t r1 = (modrm >> 3) & 7u;
+            uint32_t r2 = modrm & 7u;
+            uint32_t v;
+            assert((modrm >> 6) == 3u);
+            v = op16 ? ((regs[r1] & regs[r2]) & 0xFFFFu) : (regs[r1] & regs[r2]);
+            zf = (v == 0u) ? 1 : 0;
+        } else if (op == 0xA8u) {
+            uint8_t imm = blob[pc++];
+            zf = (((regs[0] & 0xFFu) & imm) == 0u) ? 1 : 0;
+        } else if (op == 0x88u) {
+            uint8_t modrm = blob[pc++];
+            assert((modrm >> 6) == 3u);
+            pm_set_r8(regs, modrm & 7u, (uint8_t)pm_get_r8(regs, (modrm >> 3) & 7u));
+        } else if (op == 0x89u) {
+            uint8_t modrm = blob[pc++];
+            uint32_t src = (modrm >> 3) & 7u;
+            uint32_t dst = modrm & 7u;
+            assert((modrm >> 6) == 3u);
+            if (op16) {
+                regs[dst] = (regs[dst] & 0xFFFF0000u) | (regs[src] & 0xFFFFu);
+            } else {
+                regs[dst] = regs[src];
+            }
+        } else if (op == 0x8Au) {
+            uint8_t modrm = blob[pc++];
+            assert((modrm >> 6) == 3u);
+            pm_set_r8(regs, (modrm >> 3) & 7u, (uint8_t)pm_get_r8(regs, modrm & 7u));
+        } else if (op >= 0xB0u && op <= 0xB7u) {
+            pm_set_r8(regs, op - 0xB0u, blob[pc++]);
+        } else if (op >= 0xB8u && op <= 0xBFu) {
+            if (op16) {
+                uint16_t imm = rd_le16(blob + pc);
+                pc += 2u;
+                regs[op - 0xB8u] = (regs[op - 0xB8u] & 0xFFFF0000u) | (uint32_t)imm;
+            } else {
+                uint32_t imm = rd_le32(blob + pc);
+                pc += 4u;
+                regs[op - 0xB8u] = imm;
+            }
+        } else if (op == 0x74u) {
+            int8_t rel = (int8_t)blob[pc++];
+            if (zf) {
+                pc = (uint32_t)((int32_t)pc + (int32_t)rel);
+            }
+        } else if (op == 0x75u) {
+            int8_t rel = (int8_t)blob[pc++];
+            if (!zf) {
+                pc = (uint32_t)((int32_t)pc + (int32_t)rel);
+            }
+        } else if (op == 0xECu) {
+            uint16_t port = (uint16_t)(regs[2] & 0xFFFFu);
+            uint8_t v;
+            if (port == 0x03DAu) {
+                /* Transition 08h -> 00h -> 08h so wait-for-retrace exits cleanly. */
+                static const uint8_t seq[3] = { 0x08u, 0x00u, 0x08u };
+                v = seq[retrace_seq < 3u ? retrace_seq++ : 2u];
+            } else {
+                v = nv9x_minivdd_io_in(dev, port);
+            }
+            regs[0] = (regs[0] & 0xFFFFFF00u) | (uint32_t)v;
+        } else if (op == 0xEEu) {
+            nv9x_minivdd_io_out(dev, (uint16_t)(regs[2] & 0xFFFFu),
+                                (uint8_t)(regs[0] & 0xFFu));
+        } else if (op == 0xC3u) {
+            assert(sp == 0);
+            io_regs->eax = regs[0];
+            io_regs->ecx = regs[1];
+            io_regs->edx = regs[2];
+            io_regs->ebx = regs[3];
+            io_regs->esi = regs[6];
+            io_regs->edi = regs[7];
+            return;
+        } else {
+            assert(0 && "unexpected opcode in vbe_pm16 stub");
+        }
+        steps += 1u;
+    }
+    assert(0 && "vbe_pm16 stub exceeded step limit");
+}
+
+static void test_pm_stubs_drive_trapped_ports_32bit_start(void)
+{
+    nv9x_device_t dev;
+    uint8_t *fw = NULL;
+    nv9x_mock_hw_t *hw = alloc_booted_mock(0x2206u, &fw, &dev);
+    nv9x_dos_state_t *dos = (nv9x_dos_state_t *)dev.dos;
+    uint16_t off_win = rd_le16(nv9x_vbe_pm_table_blob + 0x00u);
+    uint16_t off_start = rd_le16(nv9x_vbe_pm_table_blob + 0x02u);
+    nv9x_x86_regs_t r;
+
+    /* Put device in 640x480x32 LFB fullscreen mode. */
+    assert(nv9x_minivdd_focus_switch(&dev, 6u, 1) == 0);
+    memset(&r, 0, sizeof(r));
+    r.eax = 0x4F02u;
+    r.ebx = 0x4140u;
+    assert(nv9x_vbe_dispatch(&dev, &r) == 0);
+
+    /* Execute assembled SetWindow stub with bank 0x0109 (> 8 bits). */
+    memset(&r, 0, sizeof(r));
+    r.ebx = 0x0000u;
+    r.edx = 0x0109u;
+    exec_vbe_pm_stub(&dev, nv9x_vbe_pm_table_blob, nv9x_vbe_pm_table_size,
+                     off_win, &r);
+    assert((r.eax & 0xFFFFu) == 0x004Fu);
+    assert((r.edx & 0xFFFFu) == 0x0109u);
+    assert(dos->vbe.bank_idx == 0x0109u);
+    assert(dos->vbe_bank_idx == 0x0109u);
+    assert(dos->vbe.bank_byte_off == 0x0109u * 65536u);
+
+    /* Read back latched bank bytes via trapped 0x01CE/0x01CF ports. */
+    nv9x_minivdd_io_out(&dev, NV9X_VBE_IO_PORT_INDEX, NV9X_VBE_IO_INDEX_BANK_LO);
+    assert(nv9x_minivdd_io_in(&dev, NV9X_VBE_IO_PORT_DATA) == 0x09u);
+    nv9x_minivdd_io_out(&dev, NV9X_VBE_IO_PORT_INDEX, NV9X_VBE_IO_INDEX_BANK_HI);
+    assert(nv9x_minivdd_io_in(&dev, NV9X_VBE_IO_PORT_DATA) == 0x01u);
+
+    /* Invalid window B rejected by stub without changing bank. */
+    memset(&r, 0, sizeof(r));
+    r.ebx = 0x0001u;
+    r.edx = 0x0002u;
+    exec_vbe_pm_stub(&dev, nv9x_vbe_pm_table_blob, nv9x_vbe_pm_table_size,
+                     off_win, &r);
+    assert((r.eax & 0xFFFFu) == 0x014Fu);
+    assert(dos->vbe.bank_idx == 0x0109u);
+
+    /* Execute assembled SetDisplayStart stub with non-zero bits [31:16]. */
+    memset(&r, 0, sizeof(r));
+    r.ebx = 0x0000u;
+    r.edx = 0x0012u; /* bits [31:16] */
+    r.ecx = 0x3450u; /* bits [15:0] -> 0x00123450 */
+    exec_vbe_pm_stub(&dev, nv9x_vbe_pm_table_blob, nv9x_vbe_pm_table_size,
+                     off_start, &r);
+    assert((r.eax & 0xFFFFu) == 0x004Fu);
+    assert((r.edx & 0xFFFFu) == 0x0012u);
+    assert((r.ecx & 0xFFFFu) == 0x3450u);
+    assert(dos->vbe.display_start_byte_off == 0x00123450u);
+    assert(dos->display_start_byte_off == 0x00123450u);
+    assert(dos->display_start_addr == 0x00123450u);
+    assert(dos->crtc[0x0Cu] == 0x34u);
+    assert(dos->crtc[0x0Du] == 0x50u);
+
+    /* Execute SetDisplayStart with BL=80h (vsync) and high start 0x00251000. */
+    memset(&r, 0, sizeof(r));
+    r.ebx = 0x0080u;
+    r.edx = 0x0025u;
+    r.ecx = 0x1000u;
+    exec_vbe_pm_stub(&dev, nv9x_vbe_pm_table_blob, nv9x_vbe_pm_table_size,
+                     off_start, &r);
+    assert((r.eax & 0xFFFFu) == 0x004Fu);
+    assert(dos->vbe.display_start_byte_off == 0x00251000u);
+    assert(dos->display_start_byte_off == 0x00251000u);
+    assert(dos->vbe.vsync_flip_count == 1u);
+
+    assert(hw->real_vbios_calls == 0u);
+    teardown_mock(&dev, hw, fw);
+}
+
+static void test_4f04_full_mode_geometry_restore(void)
+{
+    nv9x_device_t dev;
+    uint8_t *fw = NULL;
+    nv9x_mock_hw_t *hw = alloc_booted_mock(0x2206u, &fw, &dev);
+    nv9x_dos_state_t *dos = (nv9x_dos_state_t *)dev.dos;
+    nv9x_x86_regs_t r;
+
+    /* Set 0x0101 (640x480x8) and save state. */
+    memset(&r, 0, sizeof(r));
+    r.eax = 0x4F02u;
+    r.ebx = 0x4101u;
+    assert(nv9x_vbe_dispatch(&dev, &r) == 0);
+    memset(&r, 0, sizeof(r));
+    r.eax = 0x4F04u;
+    r.edx = 0x0001u;
+    assert(nv9x_vbe_dispatch(&dev, &r) == 0);
+
+    /* Switch to 0x0140 (640x480x32). */
+    memset(&r, 0, sizeof(r));
+    r.eax = 0x4F02u;
+    r.ebx = 0x4140u;
+    assert(nv9x_vbe_dispatch(&dev, &r) == 0);
+    assert(dos->vbe.bytes_per_scanline == 2560u);
+    assert(dos->cur_fmt == NV9X_DOS_FMT_XRGB8888);
+
+    /* Restore 0x0101 and confirm all VBE and DOS geometry fields match. */
+    memset(&r, 0, sizeof(r));
+    r.eax = 0x4F04u;
+    r.edx = 0x0002u;
+    assert(nv9x_vbe_dispatch(&dev, &r) == 0);
+    assert(dos->vbe.current_mode == 0x0101u);
+    assert(dos->vbe.bytes_per_scanline == 640u);
+    assert(dos->vbe.bytes_per_pixel == 1u);
+    assert(dos->vbe.cur_width == 640u);
+    assert(dos->vbe.cur_height == 480u);
+    assert(dos->vbe.cur_bpp == 8u);
+    assert(dos->vbe.max_scanlines == ((32u * 1024u * 1024u) / 640u));
+    assert(dos->cur_width == 640u);
+    assert(dos->cur_height == 480u);
+    assert(dos->cur_bpp == 8u);
+    assert(dos->cur_fmt == NV9X_DOS_FMT_INDEXED_8);
+
+    assert(hw->real_vbios_calls == 0u);
+    teardown_mock(&dev, hw, fw);
+}
+
+static void test_present_error_rolls_back_4f02_and_4f07(void)
+{
+    nv9x_device_t dev;
+    uint8_t *fw = NULL;
+    nv9x_mock_hw_t *hw = alloc_booted_mock(0x2206u, &fw, &dev);
+    nv9x_dos_state_t *dos = (nv9x_dos_state_t *)dev.dos;
+    uint32_t saved_bar1_off;
+    uint32_t pre_flips;
+    uint32_t pre_vsync_flips;
+    uint32_t pre_start_off;
+    uint32_t pre_sched;
+    nv9x_x86_regs_t r;
+
+    assert(nv9x_minivdd_focus_switch(&dev, 8u, 1) == 0);
+    memset(&r, 0, sizeof(r));
+    r.eax = 0x4F02u;
+    r.ebx = 0x4140u; /* 640x480x32 LFB */
+    assert(nv9x_vbe_dispatch(&dev, &r) == 0);
+    dos->planes[0][0x10u] = 0x77u;
+
+    memset(&r, 0, sizeof(r));
+    r.eax = 0x4F07u;
+    r.ebx = 0x0000u;
+    r.ecx = 16u;
+    r.edx = 10u;
+    assert(nv9x_vbe_dispatch(&dev, &r) == 0);
+
+    pre_flips = dos->page_flip_count;
+    pre_vsync_flips = dos->vbe.vsync_flip_count;
+    pre_start_off = dos->vbe.display_start_byte_off;
+    pre_sched = dos->vbe.scheduled_start_byte_off;
+
+    /* Force out-of-range BAR1_DOS offset so vbe_present_if_fullscreen fails. */
+    saved_bar1_off = dos->dos_bar1_off;
+    dos->dos_bar1_off = NV9X_BAR1_SIZE;
+
+    /* 4F02h fails closed without mutating mode or clearing planes. */
+    memset(&r, 0, sizeof(r));
+    r.eax = 0x4F02u;
+    r.ebx = 0x4101u;
+    assert(nv9x_vbe_dispatch(&dev, &r) != 0);
+    assert((r.eax & 0xFFFFu) == 0x014Fu);
+    assert(dos->vbe.current_mode == 0x0140u);
+    assert(dos->vbe.cur_bpp == 32u);
+    assert(dos->vbe.bytes_per_scanline == 2560u);
+    assert(dos->vbe.display_start_x == 16u);
+    assert(dos->vbe.display_start_y == 10u);
+    assert(dos->cur_fmt == NV9X_DOS_FMT_XRGB8888);
+    assert(dos->planes[0][0x10u] == 0x77u);
+
+    /* Mark plane 0 page 0 dirty so 4F07h hits BAR1 sync -ERANGE failure. */
+    nv9x_minivdd_vga_write8(&dev, 0xA0000u + 0x10u, 0x77u);
+
+    /* 4F07h BL=00h, 80h, 02h, 82h all fail without mutating start or counters. */
+    memset(&r, 0, sizeof(r));
+    r.eax = 0x4F07u;
+    r.ebx = 0x0000u;
+    r.ecx = 4u;
+    r.edx = 20u;
+    assert(nv9x_vbe_dispatch(&dev, &r) != 0);
+    assert((r.eax & 0xFFFFu) == 0x014Fu);
+
+    memset(&r, 0, sizeof(r));
+    r.eax = 0x4F07u;
+    r.ebx = 0x0080u;
+    r.ecx = 4u;
+    r.edx = 20u;
+    assert(nv9x_vbe_dispatch(&dev, &r) != 0);
+    assert((r.eax & 0xFFFFu) == 0x014Fu);
+
+    memset(&r, 0, sizeof(r));
+    r.eax = 0x4F07u;
+    r.ebx = 0x0002u;
+    r.ecx = 2560u * 480u;
+    assert(nv9x_vbe_dispatch(&dev, &r) != 0);
+    assert((r.eax & 0xFFFFu) == 0x014Fu);
+
+    memset(&r, 0, sizeof(r));
+    r.eax = 0x4F07u;
+    r.ebx = 0x0082u;
+    r.ecx = 2560u * 480u;
+    assert(nv9x_vbe_dispatch(&dev, &r) != 0);
+    assert((r.eax & 0xFFFFu) == 0x014Fu);
+
+    assert(dos->vbe.display_start_x == 16u);
+    assert(dos->vbe.display_start_y == 10u);
+    assert(dos->vbe.display_start_byte_off == pre_start_off);
+    assert(dos->vbe.scheduled_start_byte_off == pre_sched);
+    assert(dos->display_start_byte_off == pre_start_off);
+    assert(dos->page_flip_count == pre_flips);
+    assert(dos->vbe.vsync_flip_count == pre_vsync_flips);
+
+    dos->dos_bar1_off = saved_bar1_off;
+
+    /* Also verify 4F02h rolls back VBE/DOS state when present fails post-snapshot. */
+    {
+        uint32_t saved_chan = dos->chan_handle;
+        dos->chan_handle = 0u;
+        memset(&r, 0, sizeof(r));
+        r.eax = 0x4F02u;
+        r.ebx = 0xC101u; /* LFB | NO_CLEAR */
+        assert(nv9x_vbe_dispatch(&dev, &r) != 0);
+        assert((r.eax & 0xFFFFu) == 0x014Fu);
+        assert(dos->vbe.current_mode == 0x0140u);
+        assert(dos->vbe.cur_bpp == 32u);
+        assert(dos->vbe.bytes_per_scanline == 2560u);
+        assert(dos->vbe.display_start_x == 16u);
+        assert(dos->vbe.display_start_y == 10u);
+        assert(dos->vbe.display_start_byte_off == pre_start_off);
+        assert(dos->cur_fmt == NV9X_DOS_FMT_XRGB8888);
+        assert(dos->display_start_byte_off == pre_start_off);
+        dos->chan_handle = saved_chan;
+    }
+
+    assert(hw->real_vbios_calls == 0u);
+    teardown_mock(&dev, hw, fw);
+}
+
 int main(void)
 {
     test_4f00_controller_info_and_vram_cap();
@@ -716,6 +1097,9 @@ int main(void)
     test_4f02_lfb_disable_and_fullscreen_gate();
     test_4f05_bank_4f06_4f07_triple_buffer_and_dac();
     test_4f0a_pm_table_and_4f0b_native_refresh();
+    test_pm_stubs_drive_trapped_ports_32bit_start();
+    test_4f04_full_mode_geometry_restore();
+    test_present_error_rolls_back_4f02_and_4f07();
     printf("PASS: test_m2_vbe30\n");
     return 0;
 }

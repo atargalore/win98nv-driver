@@ -418,6 +418,7 @@ void nv9x_dos3d_destroy(nv9x_device_t *dev)
     }
     memset(dos, 0, sizeof(*dos));
     dev->dos = NULL;
+    dev->vbe = NULL;
 }
 
 int nv9x_dos3d_present_frame(nv9x_device_t *dev,

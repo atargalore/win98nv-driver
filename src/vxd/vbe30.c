@@ -428,6 +428,65 @@ static int vbe_fn_4f01(nv9x_device_t *dev, nv9x_vbe_state_t *vbe,
     return 0;
 }
 
+static void vbe_capture_snapshot(const nv9x_dos_state_t *dos,
+                                 const nv9x_vbe_state_t *vbe,
+                                 nv9x_vbe_saved_regs_t *out)
+{
+    out->mode = vbe->current_mode;
+    out->bank_idx = vbe->bank_idx;
+    out->cur_width = vbe->cur_width;
+    out->cur_height = vbe->cur_height;
+    out->cur_bpp = vbe->cur_bpp;
+    out->bytes_per_pixel = vbe->bytes_per_pixel;
+    out->pitch_bytes = vbe->bytes_per_scanline;
+    out->pixels_per_scanline = vbe->pixels_per_scanline;
+    out->max_scanlines = vbe->max_scanlines;
+    out->start_x = vbe->display_start_x;
+    out->start_y = vbe->display_start_y;
+    out->start_byte_off = vbe->display_start_byte_off;
+    out->dos_cur_width = dos->cur_width;
+    out->dos_cur_height = dos->cur_height;
+    out->dos_cur_bpp = dos->cur_bpp;
+    out->dos_cur_fmt = dos->cur_fmt;
+    out->dos_start_addr = dos->display_start_addr;
+    out->dos_start_byte_off = dos->display_start_byte_off;
+    out->dos_unchained = dos->unchained;
+    out->lfb_active = vbe->lfb_active;
+    out->dac_bits = vbe->dac_bits;
+    out->valid = 1u;
+}
+
+static void vbe_restore_snapshot(nv9x_dos_state_t *dos,
+                                 nv9x_vbe_state_t *vbe,
+                                 const nv9x_vbe_saved_regs_t *in)
+{
+    vbe->current_mode = in->mode;
+    vbe->bank_idx = in->bank_idx;
+    vbe->bank_byte_off = (uint32_t)in->bank_idx * 65536u;
+    vbe->cur_width = in->cur_width;
+    vbe->cur_height = in->cur_height;
+    vbe->cur_bpp = in->cur_bpp;
+    vbe->bytes_per_pixel = in->bytes_per_pixel;
+    vbe->bytes_per_scanline = in->pitch_bytes;
+    vbe->pixels_per_scanline = in->pixels_per_scanline;
+    vbe->max_scanlines = in->max_scanlines;
+    vbe->display_start_x = in->start_x;
+    vbe->display_start_y = in->start_y;
+    vbe->display_start_byte_off = in->start_byte_off;
+    vbe->lfb_active = in->lfb_active;
+    vbe->dac_bits = in->dac_bits;
+
+    dos->vbe_bank_idx = (uint32_t)in->bank_idx;
+    dos->vbe_pitch_bytes = in->pitch_bytes;
+    dos->cur_width = in->dos_cur_width;
+    dos->cur_height = in->dos_cur_height;
+    dos->cur_bpp = in->dos_cur_bpp;
+    dos->cur_fmt = in->dos_cur_fmt;
+    dos->display_start_addr = in->dos_start_addr;
+    dos->display_start_byte_off = in->dos_start_byte_off;
+    dos->unchained = in->dos_unchained;
+}
+
 static int vbe_fn_4f02(nv9x_device_t *dev, nv9x_dos_state_t *dos,
                        nv9x_vbe_state_t *vbe, nv9x_x86_regs_t *r)
 {
@@ -436,6 +495,10 @@ static int vbe_fn_4f02(nv9x_device_t *dev, nv9x_dos_state_t *dos,
     int want_lfb = ((bx & NV9X_VBE_MODE_FLAG_LFB) != 0u) ? 1 : 0;
     int no_clear = ((bx & NV9X_VBE_MODE_FLAG_NO_CLEAR) != 0u) ? 1 : 0;
     const nv9x_vbe_mode_def_t *m;
+    nv9x_vbe_saved_regs_t prev;
+    uint32_t prev_sched;
+    uint8_t prev_pending;
+    uint8_t prev_occurred;
     uint32_t pitch;
     uint32_t vram_bytes;
     int rc;
@@ -457,6 +520,25 @@ static int vbe_fn_4f02(nv9x_device_t *dev, nv9x_dos_state_t *dos,
         vbe_set_ax(r, NV9X_VBE_FAIL);
         return -ENOSPC;
     }
+
+    /* Fail closed before clearing shadow planes if BAR1_DOS offset is invalid. */
+    if (dos->in_dos_fullscreen != 0u && dos->dos3d_ready != 0u &&
+        dev->gsp_ready != 0u && dev->bar1_lin != NULL) {
+        uint64_t bar1_limit = (dev->bar1_size <= (uint64_t)NV9X_BAR1_SIZE)
+                                  ? dev->bar1_size
+                                  : (uint64_t)NV9X_BAR1_SIZE;
+        uint64_t span = (uint64_t)(NV9X_DOS_PLANE_COUNT * NV9X_DOS_PLANE_SIZE);
+        if ((uint64_t)dos->dos_bar1_off >= bar1_limit ||
+            span > (bar1_limit - (uint64_t)dos->dos_bar1_off)) {
+            vbe_set_ax(r, NV9X_VBE_FAIL);
+            return -ERANGE;
+        }
+    }
+
+    vbe_capture_snapshot(dos, vbe, &prev);
+    prev_sched = vbe->scheduled_start_byte_off;
+    prev_pending = vbe->flip_pending;
+    prev_occurred = vbe->flip_occurred;
 
     vbe->current_mode = mode_id;
     vbe->lfb_active = (uint8_t)want_lfb;
@@ -501,6 +583,10 @@ static int vbe_fn_4f02(nv9x_device_t *dev, nv9x_dos_state_t *dos,
 
     rc = vbe_present_if_fullscreen(dev, dos);
     if (rc != 0) {
+        vbe_restore_snapshot(dos, vbe, &prev);
+        vbe->scheduled_start_byte_off = prev_sched;
+        vbe->flip_pending = prev_pending;
+        vbe->flip_occurred = prev_occurred;
         vbe_set_ax(r, NV9X_VBE_FAIL);
         return rc;
     }
@@ -533,34 +619,13 @@ static int vbe_fn_4f04(nv9x_dos_state_t *dos, nv9x_vbe_state_t *vbe,
         return 0;
     }
     if (sub == 0x01u) {
-        vbe->saved_state.mode = vbe->current_mode;
-        vbe->saved_state.bank_idx = vbe->bank_idx;
-        vbe->saved_state.pitch_bytes = vbe->bytes_per_scanline;
-        vbe->saved_state.pixels_per_scanline = vbe->pixels_per_scanline;
-        vbe->saved_state.start_x = vbe->display_start_x;
-        vbe->saved_state.start_y = vbe->display_start_y;
-        vbe->saved_state.start_byte_off = vbe->display_start_byte_off;
-        vbe->saved_state.lfb_active = vbe->lfb_active;
-        vbe->saved_state.dac_bits = vbe->dac_bits;
-        vbe->saved_state.valid = 1u;
+        vbe_capture_snapshot(dos, vbe, &vbe->saved_state);
         vbe_set_ax(r, NV9X_VBE_OK);
         return 0;
     }
     if (sub == 0x02u) {
         if (vbe->saved_state.valid != 0u) {
-            vbe->current_mode = vbe->saved_state.mode;
-            vbe->bank_idx = vbe->saved_state.bank_idx;
-            vbe->bank_byte_off = (uint32_t)vbe->bank_idx * 65536u;
-            vbe->bytes_per_scanline = vbe->saved_state.pitch_bytes;
-            vbe->pixels_per_scanline = vbe->saved_state.pixels_per_scanline;
-            vbe->display_start_x = vbe->saved_state.start_x;
-            vbe->display_start_y = vbe->saved_state.start_y;
-            vbe->display_start_byte_off = vbe->saved_state.start_byte_off;
-            vbe->lfb_active = vbe->saved_state.lfb_active;
-            vbe->dac_bits = vbe->saved_state.dac_bits;
-            dos->vbe_bank_idx = (uint32_t)vbe->bank_idx;
-            dos->vbe_pitch_bytes = vbe->bytes_per_scanline;
-            dos->display_start_byte_off = vbe->display_start_byte_off;
+            vbe_restore_snapshot(dos, vbe, &vbe->saved_state);
         }
         vbe_set_ax(r, NV9X_VBE_OK);
         return 0;
@@ -710,25 +775,28 @@ static int vbe_fn_4f07(nv9x_device_t *dev, nv9x_dos_state_t *dos,
         uint32_t y = r->edx & 0xFFFFu;
         uint64_t off64 = ((uint64_t)y * (uint64_t)pitch) +
                          ((uint64_t)x * (uint64_t)bpp_bytes);
+        uint32_t old_dos_start;
 
         if (off64 >= (uint64_t)vram_bytes) {
             vbe_set_ax(r, NV9X_VBE_FAIL);
             return -ERANGE;
+        }
+        old_dos_start = dos->display_start_byte_off;
+        dos->display_start_byte_off = (uint32_t)off64;
+        rc = vbe_present_if_fullscreen(dev, dos);
+        if (rc != 0) {
+            dos->display_start_byte_off = old_dos_start;
+            vbe_set_ax(r, NV9X_VBE_FAIL);
+            return rc;
         }
         vbe->display_start_x = x;
         vbe->display_start_y = y;
         vbe->display_start_byte_off = (uint32_t)off64;
         vbe->flip_pending = 0u;
         vbe->flip_occurred = 1u;
-        dos->display_start_byte_off = (uint32_t)off64;
         dos->page_flip_count += 1u;
         if (bl == 0x80u) {
             vbe->vsync_flip_count += 1u;
-        }
-        rc = vbe_present_if_fullscreen(dev, dos);
-        if (rc != 0) {
-            vbe_set_ax(r, NV9X_VBE_FAIL);
-            return rc;
         }
         vbe_set_ax(r, NV9X_VBE_OK);
         return 0;
@@ -736,31 +804,39 @@ static int vbe_fn_4f07(nv9x_device_t *dev, nv9x_dos_state_t *dos,
 
     if (bl == 0x02u || bl == 0x82u) {
         uint32_t byte_off = r->ecx;
+        int is_live_fullscreen;
+        uint32_t old_dos_start;
+
         if (byte_off >= vram_bytes) {
             vbe_set_ax(r, NV9X_VBE_FAIL);
             return -ERANGE;
         }
-        vbe->scheduled_start_byte_off = byte_off;
-        vbe->display_start_byte_off = byte_off;
-        vbe->display_start_y = byte_off / pitch;
-        vbe->display_start_x = (byte_off % pitch) / bpp_bytes;
-        dos->display_start_byte_off = byte_off;
-        dos->page_flip_count += 1u;
-        if (bl == 0x82u) {
-            vbe->vsync_flip_count += 1u;
-        }
-        if (dos->in_dos_fullscreen != 0u &&
-            dos->dos3d_ready != 0u && dev->gsp_ready != 0u) {
+        is_live_fullscreen = (dos->in_dos_fullscreen != 0u &&
+                              dos->dos3d_ready != 0u &&
+                              dev->gsp_ready != 0u) ? 1 : 0;
+        if (is_live_fullscreen) {
+            old_dos_start = dos->display_start_byte_off;
+            dos->display_start_byte_off = byte_off;
             rc = vbe_present_if_fullscreen(dev, dos);
             if (rc != 0) {
+                dos->display_start_byte_off = old_dos_start;
                 vbe_set_ax(r, NV9X_VBE_FAIL);
                 return rc;
             }
             vbe->flip_pending = 0u;
             vbe->flip_occurred = 1u;
         } else {
+            dos->display_start_byte_off = byte_off;
             vbe->flip_pending = 1u;
             vbe->flip_occurred = 0u;
+        }
+        vbe->scheduled_start_byte_off = byte_off;
+        vbe->display_start_byte_off = byte_off;
+        vbe->display_start_y = byte_off / pitch;
+        vbe->display_start_x = (byte_off % pitch) / bpp_bytes;
+        dos->page_flip_count += 1u;
+        if (bl == 0x82u) {
+            vbe->vsync_flip_count += 1u;
         }
         vbe_set_ax(r, NV9X_VBE_OK);
         return 0;
@@ -979,5 +1055,134 @@ int nv9x_vbe_dispatch(nv9x_device_t *dev, nv9x_x86_regs_t *r)
     default:
         vbe_set_ax(r, NV9X_VBE_FAIL);
         return -ENOSYS;
+    }
+}
+
+uint8_t nv9x_vbe_io_in(nv9x_device_t *dev, uint16_t port)
+{
+    nv9x_vbe_state_t *vbe;
+
+    if (dev == NULL) {
+        return 0xFFu;
+    }
+    vbe = nv9x_vbe_acquire(dev);
+    if (vbe == NULL) {
+        return 0xFFu;
+    }
+    if (port == NV9X_VBE_IO_PORT_INDEX) {
+        return vbe->io_index;
+    }
+    if (port != NV9X_VBE_IO_PORT_DATA) {
+        return 0xFFu;
+    }
+
+    switch (vbe->io_index) {
+    case NV9X_VBE_IO_INDEX_BANK_LO:
+        return vbe->io_bank_lo_latch;
+    case NV9X_VBE_IO_INDEX_BANK_HI:
+        return (uint8_t)((vbe->bank_idx >> 8) & 0xFFu);
+    case NV9X_VBE_IO_INDEX_START_B0:
+        return vbe->io_start_latch[0];
+    case NV9X_VBE_IO_INDEX_START_B1:
+        return vbe->io_start_latch[1];
+    case NV9X_VBE_IO_INDEX_START_B2:
+        return vbe->io_start_latch[2];
+    case NV9X_VBE_IO_INDEX_START_B3:
+        return vbe->io_start_latch[3];
+    case NV9X_VBE_IO_INDEX_START_COMMIT:
+        return vbe->io_start_commit_flags;
+    default:
+        return 0u;
+    }
+}
+
+void nv9x_vbe_io_out(nv9x_device_t *dev, uint16_t port, uint8_t val)
+{
+    nv9x_dos_state_t *dos;
+    nv9x_vbe_state_t *vbe;
+
+    if (dev == NULL) {
+        return;
+    }
+    dos = nv9x_dos_acquire(dev);
+    if (dos == NULL) {
+        return;
+    }
+    vbe = nv9x_vbe_acquire(dev);
+    if (vbe == NULL) {
+        return;
+    }
+    if (port == NV9X_VBE_IO_PORT_INDEX) {
+        vbe->io_index = val;
+        return;
+    }
+    if (port != NV9X_VBE_IO_PORT_DATA) {
+        return;
+    }
+
+    switch (vbe->io_index) {
+    case NV9X_VBE_IO_INDEX_BANK_LO:
+        vbe->io_bank_lo_latch = val;
+        break;
+    case NV9X_VBE_IO_INDEX_BANK_HI: {
+        uint16_t bank = (uint16_t)(((uint16_t)val << 8) |
+                                   (uint16_t)vbe->io_bank_lo_latch);
+        if ((uint32_t)bank < vbe_total_mem_64k(dev)) {
+            vbe->bank_idx = bank;
+            vbe->bank_byte_off = (uint32_t)bank * 65536u;
+            dos->vbe_bank_idx = (uint32_t)bank;
+        }
+        break;
+    }
+    case NV9X_VBE_IO_INDEX_START_B0:
+        vbe->io_start_latch[0] = val;
+        break;
+    case NV9X_VBE_IO_INDEX_START_B1:
+        vbe->io_start_latch[1] = val;
+        break;
+    case NV9X_VBE_IO_INDEX_START_B2:
+        vbe->io_start_latch[2] = val;
+        break;
+    case NV9X_VBE_IO_INDEX_START_B3:
+        vbe->io_start_latch[3] = val;
+        break;
+    case NV9X_VBE_IO_INDEX_START_COMMIT: {
+        uint32_t start = ((uint32_t)vbe->io_start_latch[0]) |
+                         ((uint32_t)vbe->io_start_latch[1] << 8) |
+                         ((uint32_t)vbe->io_start_latch[2] << 16) |
+                         ((uint32_t)vbe->io_start_latch[3] << 24);
+        uint32_t old_dos_start;
+        int rc;
+
+        if (start >= vbe_vram_bytes(dev)) {
+            break;
+        }
+        old_dos_start = dos->display_start_byte_off;
+        dos->display_start_byte_off = start;
+        rc = vbe_present_if_fullscreen(dev, dos);
+        if (rc != 0) {
+            dos->display_start_byte_off = old_dos_start;
+            break;
+        }
+        vbe->io_start_commit_flags = val;
+        vbe->display_start_byte_off = start;
+        if (vbe->bytes_per_scanline > 0u && vbe->bytes_per_pixel > 0u) {
+            vbe->display_start_y = start / vbe->bytes_per_scanline;
+            vbe->display_start_x = (start % vbe->bytes_per_scanline) /
+                                   vbe->bytes_per_pixel;
+        }
+        dos->display_start_addr = start;
+        dos->crtc[0x0Cu] = (uint8_t)((start >> 8) & 0xFFu);
+        dos->crtc[0x0Du] = (uint8_t)(start & 0xFFu);
+        vbe->flip_pending = 0u;
+        vbe->flip_occurred = 1u;
+        dos->page_flip_count += 1u;
+        if ((val & 0x80u) != 0u) {
+            vbe->vsync_flip_count += 1u;
+        }
+        break;
+    }
+    default:
+        break;
     }
 }

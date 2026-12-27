@@ -1000,6 +1000,28 @@ typedef struct nv9x_dos_rect {
 #define NV9X_VBE_V12_OEM_OFF            0x0092u
 #define NV9X_VBE_OEM_DATA_OFF           0x0100u
 
+/*
+ * Trapped virtual VBE byte-wide I/O register interface (ports 0x01CE/0x01CF)
+ * driven by the 4F0Ah protected-mode stubs in vbe_pm16.asm.
+ * Index port 0x01CE selects the register; data port 0x01CF reads/writes 1 byte:
+ *   0x05 BANK_LO       - bits [7:0]  of 16-bit 64 KB Window A bank index (latched)
+ *   0x06 BANK_HI       - bits [15:8] of bank index; write commits bank atomically
+ *   0x07 START_B0      - bits [7:0]  of 32-bit display start address (latched)
+ *   0x08 START_B1      - bits [15:8] of 32-bit display start address (latched)
+ *   0x09 START_B2      - bits [23:16] of 32-bit display start address (latched)
+ *   0x0A START_B3      - bits [31:24] of 32-bit display start address (latched)
+ *   0x0B START_COMMIT  - write commits full 32-bit start address (bit 7 = vsync)
+ */
+#define NV9X_VBE_IO_PORT_INDEX          0x01CEu
+#define NV9X_VBE_IO_PORT_DATA           0x01CFu
+#define NV9X_VBE_IO_INDEX_BANK_LO       0x05u
+#define NV9X_VBE_IO_INDEX_BANK_HI       0x06u
+#define NV9X_VBE_IO_INDEX_START_B0      0x07u
+#define NV9X_VBE_IO_INDEX_START_B1      0x08u
+#define NV9X_VBE_IO_INDEX_START_B2      0x09u
+#define NV9X_VBE_IO_INDEX_START_B3      0x0Au
+#define NV9X_VBE_IO_INDEX_START_COMMIT  0x0Bu
+
 #pragma pack(push, 1)
 
 /* Exact 512-byte VESA VBE 3.0 VbeInfoBlock. */
@@ -1097,15 +1119,26 @@ NV9X_STATIC_ASSERT(sizeof(nv9x_vbe_pm_table_hdr_t) == 8u, "PM table header must 
 typedef struct nv9x_vbe_saved_regs {
     uint16_t mode;
     uint16_t bank_idx;
+    uint32_t cur_width;
+    uint32_t cur_height;
+    uint32_t cur_bpp;
+    uint32_t bytes_per_pixel;
     uint32_t pitch_bytes;
     uint32_t pixels_per_scanline;
+    uint32_t max_scanlines;
     uint32_t start_x;
     uint32_t start_y;
     uint32_t start_byte_off;
+    uint32_t dos_cur_width;
+    uint32_t dos_cur_height;
+    uint32_t dos_cur_bpp;
+    uint32_t dos_cur_fmt;
+    uint32_t dos_start_addr;
+    uint32_t dos_start_byte_off;
+    uint8_t  dos_unchained;
     uint8_t  lfb_active;
     uint8_t  dac_bits;
     uint8_t  valid;
-    uint8_t  pad;
 } nv9x_vbe_saved_regs_t;
 
 typedef struct nv9x_vbe_state {
@@ -1114,7 +1147,10 @@ typedef struct nv9x_vbe_state {
     uint8_t                dac_bits;
     uint8_t                flip_pending;
     uint8_t                flip_occurred;
-    uint8_t                pad0[3];
+    uint8_t                io_index;
+    uint8_t                io_bank_lo_latch;
+    uint8_t                io_start_commit_flags;
+    uint8_t                io_start_latch[4];
 
     uint16_t               current_mode;
     uint16_t               bank_idx;
@@ -1267,6 +1303,8 @@ extern const uint32_t nv9x_vbe_pm_table_size;
 
 nv9x_vbe_state_t *nv9x_vbe_acquire(nv9x_device_t *dev);
 void              nv9x_vbe_bind_buffer(nv9x_device_t *dev, void *buf, uint32_t len);
+uint8_t           nv9x_vbe_io_in(nv9x_device_t *dev, uint16_t port);
+void              nv9x_vbe_io_out(nv9x_device_t *dev, uint16_t port, uint8_t val);
 int               nv9x_vbe_dispatch(nv9x_device_t *dev, nv9x_x86_regs_t *r);
 
 #ifdef __cplusplus

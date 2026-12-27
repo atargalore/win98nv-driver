@@ -752,6 +752,10 @@ uint8_t nv9x_minivdd_io_in(nv9x_device_t *dev, uint16_t port)
         return status;
     }
 
+    case NV9X_VBE_IO_PORT_INDEX:
+    case NV9X_VBE_IO_PORT_DATA:
+        return nv9x_vbe_io_in(dev, port);
+
     default:
         return 0xFFu;
     }
@@ -770,6 +774,11 @@ void nv9x_minivdd_io_out(nv9x_device_t *dev, uint16_t port, uint8_t val)
     }
 
     switch (port) {
+    case NV9X_VBE_IO_PORT_INDEX:
+    case NV9X_VBE_IO_PORT_DATA:
+        nv9x_vbe_io_out(dev, port, val);
+        break;
+
     case 0x03C0u:
         if (dos->ac_flip_flop == 0u) {
             dos->ac_idx = (uint8_t)(val & 0x1Fu);
