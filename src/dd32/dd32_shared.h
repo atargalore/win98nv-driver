@@ -432,6 +432,89 @@ struct nv9x_dd_ctx {
     uint32_t          vsync_mode;
 };
 
+/* Buffer usage flags for nv9x_vb_create (mirrors D3DUSAGE_* subset). */
+#define NV9X_BUF_USAGE_WRITEONLY        0x00000008u
+#define NV9X_BUF_USAGE_DYNAMIC          0x00000200u
+
+/* Buffer lock flags for nv9x_vb_lock (aliases existing DirectDraw lock flags). */
+#define NV9X_BUF_LOCK_READONLY          NV9X_DDLOCK_READONLY
+#define NV9X_BUF_LOCK_WRITEONLY         NV9X_DDLOCK_WRITEONLY
+#define NV9X_BUF_LOCK_NOOVERWRITE       NV9X_DDLOCK_NOOVERWRITE
+#define NV9X_BUF_LOCK_DISCARD           NV9X_DDLOCK_DISCARDCONTENTS
+#define NV9X_BUF_LOCK_DONOTWAIT         NV9X_DDLOCK_DONOTWAIT
+
+/* Alignment and tracking capacity for BAR1 dynamic VB/IB ring. */
+#define NV9X_VB_RING_ALIGN              256u
+#define NV9X_VB_RING_MAX_SLICES         64u
+
+/*
+ * Wait for a GPU fence before reusing an in-flight VB/IB ring slice.
+ * Returns 0 when GPU completed fence >= `fence`, >0 if busy (donotwait),
+ * or <0 on error.
+ */
+typedef int (*nv9x_vb_wait_fence_fn)(void *user_ctx, uint64_t fence,
+                                     uint32_t timeout_ms, uint32_t donotwait);
+
+typedef struct nv9x_vb_ring_slice {
+    uint32_t start;
+    uint32_t end;
+    uint64_t fence;
+    uint64_t owner_id;
+    uint8_t  pinned;
+    uint8_t  pad[7];
+} nv9x_vb_ring_slice_t;
+
+typedef struct nv9x_vb_ring {
+    uint64_t               gpu_va_base;
+    uint32_t               size;
+    uint32_t               write_off;
+    uint8_t               *cpu_ptr;
+    uint64_t               completed_fence;
+    uint64_t               next_owner_id;
+    uint32_t               slice_count;
+    uint32_t               wait_count;
+    uint64_t               last_waited_fence;
+    nv9x_vb_ring_slice_t   slices[NV9X_VB_RING_MAX_SLICES];
+    nv9x_vb_wait_fence_fn  wait_fence_fn;
+    void                  *wait_fence_ctx;
+    uint32_t               bo_handle;
+    uint32_t               initialized;
+    uint64_t               vram_off;
+} nv9x_vb_ring_t;
+
+typedef struct nv9x_hw_buf {
+    uint32_t pid;
+    uint32_t bo_handle;
+    uint64_t gpu_va;
+    uint64_t vram_off;
+    uint32_t size;
+    uint32_t alloc_size;
+    uint32_t usage;
+    uint32_t heap;
+    uint64_t owner_id;
+    uint32_t ring_off;
+    uint32_t ring_size;
+    uint64_t cpu_ptr;
+    uint64_t last_fence;
+    uint64_t last_dma_fence;
+    uint32_t lock_off;
+    uint32_t lock_len;
+    uint32_t lock_flags;
+    uint32_t bounce_bo_handle;
+    uint64_t bounce_gpu_va;
+    uint64_t bounce_vram_off;
+    uint64_t bounce_size;
+    uint64_t bounce_cpu_ptr;
+    uint8_t  is_index_buf;
+    uint8_t  is_dynamic;
+    uint8_t  in_high_vram;
+    uint8_t  has_ring_slice;
+    uint8_t  locked;
+    uint8_t  bounce_readback_pending;
+    uint8_t  bounce_upload_pending;
+    uint8_t  pad;
+} nv9x_hw_buf_t;
+
 /* Per-PID VxD handle table API (zero shared Win32 HANDLE across PIDs). */
 void      nv9x_dd32_set_vxd_transport(const nv9x_dd32_vxd_transport_t *transport);
 void      nv9x_dd32_reset_handle_table(void);
@@ -444,6 +527,26 @@ int       nv9x_dd32_ioctl(uint32_t pid, uint32_t code,
                           const void *in_buf, uint32_t in_len,
                           void *out_buf, uint32_t out_len,
                           uint32_t *bytes_ret);
+int       nv9x_dd32_wait_dma_fence(uint32_t pid, uint64_t fence,
+                                   uint32_t timeout_ms, uint32_t donotwait);
+int       nv9x_dd32_emit_ce_copy(nv9x_dd_ctx_t *ctx,
+                                 uint32_t src_handle, uint64_t src_va, uint64_t src_off,
+                                 uint32_t dst_handle, uint64_t dst_va, uint64_t dst_off,
+                                 uint64_t size, uint64_t *out_dma_fence);
+
+/* Hardware VB/IB allocator & fence-safe BAR1 DISCARD/NOOVERWRITE ring (Task 10). */
+int      nv9x_vb_ring_init(nv9x_vb_ring_t *r, uint64_t gpu_va_base,
+                           uint32_t size, void *cpu_ptr);
+void     nv9x_vb_ring_set_fence_cb(nv9x_vb_ring_t *r,
+                                   nv9x_vb_wait_fence_fn fn, void *user_ctx);
+int      nv9x_vb_create(nv9x_dd_ctx_t *ctx, uint32_t size, uint32_t usage,
+                        int is_index_buf, nv9x_hw_buf_t **out);
+int      nv9x_vb_destroy(nv9x_dd_ctx_t *ctx, nv9x_hw_buf_t *buf);
+int      nv9x_vb_lock(nv9x_dd_ctx_t *ctx, nv9x_hw_buf_t *buf, uint32_t off,
+                      uint32_t len, uint32_t flags, void **out_ptr);
+int      nv9x_vb_unlock(nv9x_dd_ctx_t *ctx, nv9x_hw_buf_t *buf,
+                        uint64_t current_fence);
+uint64_t nv9x_vb_bind_gpu_va(const nv9x_hw_buf_t *buf);
 
 /* DirectDraw 1-7 HAL lifecycle & callbacks. */
 int      nv9x_ddraw_init(nv9x_dd_ctx_t *ctx, uint32_t pid);

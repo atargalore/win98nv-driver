@@ -68,6 +68,7 @@ set_target_properties(makeshared PROPERTIES
 # DirectDraw 1-7 HAL library (host-testable, zero WineD3D dependencies).
 add_library(nv9x_dd32_hal STATIC
     src/dd32/ddraw_hal.c
+    src/dd32/d3d_vb_ring.c
 )
 target_include_directories(nv9x_dd32_hal PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/src/dd32
@@ -159,4 +160,10 @@ if(NV9X_BUILD_TESTS AND NOT CMAKE_CROSSCOMPILING)
     add_dependencies(test_m3_makeshared_and_ddraw makeshared)
     target_link_libraries(test_m3_makeshared_and_ddraw PRIVATE nv9x_dd32_hal nv9x_vxd_core nv9x_mock_hw)
     add_test(NAME test_m3_makeshared_and_ddraw COMMAND test_m3_makeshared_and_ddraw)
+
+    add_executable(test_m3_vb_ring
+        tests/test_m3_vb_ring.c
+    )
+    target_link_libraries(test_m3_vb_ring PRIVATE nv9x_dd32_hal nv9x_vxd_core nv9x_mock_hw)
+    add_test(NAME test_m3_vb_ring COMMAND test_m3_vb_ring)
 endif()

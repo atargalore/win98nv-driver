@@ -626,7 +626,7 @@ static int dd_submit_pb(nv9x_dd_ctx_t *ctx, const uint32_t *words,
     return 0;
 }
 
-static int dd_emit_ce_copy(nv9x_dd_ctx_t *ctx,
+int nv9x_dd32_emit_ce_copy(nv9x_dd_ctx_t *ctx,
                            uint32_t src_handle, uint64_t src_va, uint64_t src_off,
                            uint32_t dst_handle, uint64_t dst_va, uint64_t dst_off,
                            uint64_t size, uint64_t *out_dma_fence)
@@ -642,7 +642,7 @@ static int dd_emit_ce_copy(nv9x_dd_ctx_t *ctx,
     uint64_t dva = dst_va + dst_off;
     int rc;
 
-    if (size == 0ULL || size > 0xFFFFFFFFULL) {
+    if (ctx == NULL || size == 0ULL || size > 0xFFFFFFFFULL) {
         return -1;
     }
 
@@ -689,23 +689,28 @@ static int dd_emit_ce_copy(nv9x_dd_ctx_t *ctx,
     return 0;
 }
 
-static int dd_sync_dma_fence(nv9x_dd_ctx_t *ctx, nv9x_dd_surface_t *surf,
-                             uint32_t donotwait)
+static int dd_emit_ce_copy(nv9x_dd_ctx_t *ctx,
+                           uint32_t src_handle, uint64_t src_va, uint64_t src_off,
+                           uint32_t dst_handle, uint64_t dst_va, uint64_t dst_off,
+                           uint64_t size, uint64_t *out_dma_fence)
+{
+    return nv9x_dd32_emit_ce_copy(ctx, src_handle, src_va, src_off,
+                                  dst_handle, dst_va, dst_off,
+                                  size, out_dma_fence);
+}
+
+int nv9x_dd32_wait_dma_fence(uint32_t pid, uint64_t fence,
+                             uint32_t timeout_ms, uint32_t donotwait)
 {
     nv9x_dd32_vxd_transport_t tr;
-    int rc;
 
-    if (surf == NULL || surf->last_dma_fence == 0ULL) {
+    if (fence == 0ULL) {
         return 0;
     }
-
     dd32_snapshot_transport(&tr);
     if (tr.wait_dma_fence_fn != NULL) {
-        rc = tr.wait_dma_fence_fn(tr.user_ctx, ctx->pid, surf->last_dma_fence,
-                                  donotwait ? 0u : 1000u, donotwait);
-        if (rc != 0) {
-            return rc;
-        }
+        return tr.wait_dma_fence_fn(tr.user_ctx, pid, fence,
+                                    timeout_ms, donotwait);
     }
     /*
      * When no wait_dma_fence_fn hook is supplied, NV9X_IOCTL_BO_DMA_COPY in
@@ -713,6 +718,23 @@ static int dd_sync_dma_fence(nv9x_dd_ctx_t *ctx, nv9x_dd_surface_t *surf,
      * mm->last_fence is distinct from channel fences, so it must never be
      * passed to NV9X_IOCTL_CHAN_WAIT_FENCE).
      */
+    return 0;
+}
+
+static int dd_sync_dma_fence(nv9x_dd_ctx_t *ctx, nv9x_dd_surface_t *surf,
+                             uint32_t donotwait)
+{
+    int rc;
+
+    if (surf == NULL || surf->last_dma_fence == 0ULL) {
+        return 0;
+    }
+
+    rc = nv9x_dd32_wait_dma_fence(ctx->pid, surf->last_dma_fence,
+                                  donotwait ? 0u : 1000u, donotwait);
+    if (rc != 0) {
+        return rc;
+    }
     surf->last_dma_fence = 0ULL;
     return 0;
 }
