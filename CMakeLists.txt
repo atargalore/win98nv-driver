@@ -69,6 +69,8 @@ set_target_properties(makeshared PROPERTIES
 add_library(nv9x_dd32_hal STATIC
     src/dd32/ddraw_hal.c
     src/dd32/d3d_vb_ring.c
+    src/dd32/sm8x_frontend.c
+    src/dd32/sm8x_encode.c
 )
 target_include_directories(nv9x_dd32_hal PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/src/dd32
@@ -166,4 +168,10 @@ if(NV9X_BUILD_TESTS AND NOT CMAKE_CROSSCOMPILING)
     )
     target_link_libraries(test_m3_vb_ring PRIVATE nv9x_dd32_hal nv9x_vxd_core nv9x_mock_hw)
     add_test(NAME test_m3_vb_ring COMMAND test_m3_vb_ring)
+
+    add_executable(test_m3_sm8x_compiler
+        tests/test_m3_sm8x_compiler.c
+    )
+    target_link_libraries(test_m3_sm8x_compiler PRIVATE nv9x_dd32_hal)
+    add_test(NAME test_m3_sm8x_compiler COMMAND test_m3_sm8x_compiler)
 endif()
