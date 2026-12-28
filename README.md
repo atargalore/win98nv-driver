@@ -2,12 +2,12 @@
 
 An MIT-licensed, hardware-accelerated **Windows 98 SE (`4.10.2222A`)** graphics driver stack targeting consumer **NVIDIA GeForce RTX 30-series (`GA102`–`GA107`, desktop & laptop)** and **RTX 40-series (`AD102`–`AD107`, desktop & laptop, including SUPER and Max-Q SKUs)**. Built on published MIT-licensed open-source NVIDIA interfaces (`drm/nouveau` GSP-RM `r570`, `NVIDIA/open-gpu-kernel-modules` `570.x` headers, Mesa `nvc0`/NAK encoding docs, and Imagination `powervr-graphics/PowerVR-Series1`).
 
-> **Status (`v1.0.0.1` — offline-verified):** All 13 driver binaries cross-compile cleanly on Linux with Open Watcom v2, NASM, and MinGW-w64 i686, and pass `16/16` CTest host/mock suites + `11/11` Python integrity tests. No physical Windows 98 SE + RTX hardware test pass has been run yet — see [`docs/HARDWARE_TEST_MATRIX.md`](docs/HARDWARE_TEST_MATRIX.md) for bare-metal bring-up checklists and the remaining live-hardware items.
+> **Status (`v1.0.0.2` — offline-verified):** All 13 driver binaries cross-compile cleanly on Linux with Open Watcom v2, NASM, and MinGW-w64 i686, and pass `16/16` CTest host/mock suites + `11/11` Python integrity tests. No physical Windows 98 SE + RTX hardware test pass has been run yet — see [`docs/HARDWARE_TEST_MATRIX.md`](docs/HARDWARE_TEST_MATRIX.md) for bare-metal bring-up checklists and the remaining live-hardware items.
 
 ## Download Prebuilt Release
 
-- **GitHub Release:** [v1.0.0.1](https://github.com/atargalore/win98nv-driver/releases/tag/v1.0.0.1)
-- **Archive (`629K`, Win98-compatible Deflate ZIP):** [`nv9x-win98se-v1.0.0.1.zip`](https://github.com/atargalore/win98nv-driver/raw/release-binaries/nv9x-win98se-v1.0.0.1.zip) ([SHA-256](https://github.com/atargalore/win98nv-driver/raw/release-binaries/nv9x-win98se-v1.0.0.1.zip.sha256): `b67a75115b490eaea1a4c446401ff5b5fb608e8e81b657362f1c619df11ef35a`)
+- **GitHub Release:** [v1.0.0.2](https://github.com/atargalore/win98nv-driver/releases/tag/v1.0.0.2)
+- **Archive (`639K`, Win98-compatible Deflate ZIP):** [`nv9x-win98se-v1.0.0.2.zip`](https://github.com/atargalore/win98nv-driver/raw/release-binaries/nv9x-win98se-v1.0.0.2.zip) ([SHA-256](https://github.com/atargalore/win98nv-driver/raw/release-binaries/nv9x-win98se-v1.0.0.2.zip.sha256): `5a11d5fd2df9e07e949eddcd2e8258ba6179220b93dbba83bd0baa06809ed8b9`)
 
 ## Architecture & Included Deliverables (`dist/nv9x/`)
 
@@ -53,7 +53,7 @@ Shared GPU classes across both families include `FERMI_TWOD_A` (`0x902D`), `KEPL
    python3 tools/extract_gsp_firmware.py --help
    ```
    Copy the resulting `GSPGA10X.BIN` to `C:\WINDOWS\SYSTEM\GSPGA10X.BIN` (or alongside `INSTALL.BAT`).
-4. **Install:** Extract `nv9x-win98se-v1.0.0.1.zip`, run `INSTALL.BAT`, then in Windows 98 SE open **Device Manager → Display adapters → Update Driver → Have Disk...** and select `C:\DRIVERS\NV9X\NV9X.INF`. Reboot and review `C:\NV9XBOOT.LOG`.
+4. **Install:** Extract `nv9x-win98se-v1.0.0.2.zip`, run `INSTALL.BAT`, then in Windows 98 SE open **Device Manager → Display adapters → Update Driver → Have Disk...** and select `C:\DRIVERS\NV9X\NV9X.INF`. Reboot and review `C:\NV9XBOOT.LOG`.
 
 ## Remaining Bare-Metal Bring-Up Items
 
