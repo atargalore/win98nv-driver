@@ -2,7 +2,7 @@
 
 This checklist guides bare-metal and VFIO validation of the `NV9X` Windows 98 SE
 driver package (`dist/nv9x/`, 13 staged artifacts) on physical NVIDIA Ampere
-(`GA102`) and Ada Lovelace (`AD102`–`AD107`) GPUs.
+(`GA102`–`GA107`, desktop & laptop) and Ada Lovelace (`AD102`–`AD107`, desktop & laptop) GPUs.
 
 > **Proprietary Firmware Notice:** No NVIDIA `*.BIN` firmware files are bundled
 > in this repository or in `dist/nv9x/`. Extract `GSPGA10X.BIN` locally before
@@ -17,14 +17,31 @@ driver package (`dist/nv9x/`, 13 staged artifacts) on physical NVIDIA Ampere
 | Boot Mode | **CSM / Legacy BIOS** | Windows 98 SE requires real-mode BIOS / INT 10h bring-up |
 | Above 4G Decoding | **Disabled** | Keeps `BAR0` (16 MB) and `BAR1` (256 MB) strictly `< 4 GB` for 32-bit Ring-0 addressing |
 | Resizable BAR (ReBAR) | **Disabled** | Preserves fixed 256 MB `BAR1` aperture layout (`nv9x_abi.h`) |
-| Primary Display Adapter | PEG / PCIe slot with RTX 3080 or RTX 40-series | Single primary VGA GPU, single active DP/HDMI monitor (v1) |
+| Primary Display Adapter | PEG / PCIe slot (or MUXed laptop dGPU) with RTX 30/40-series | Single primary VGA GPU, single active DP/HDMI/panel output (v1) |
 | Chipset RAM Visible to Win98 | `<= 512 MB` (or `MaxPhysPage` patched) | Avoids Win98 SE `VCACHE` / high-RAM boot hangs unrelated to `NV9X` |
 | Serial Debug Console (optional) | `COM1` (`0x3F8`, 115200 8N1) | Mirrors `C:\NV9XBOOT.LOG` when `SerialLog=1` |
 
-### Supported PCI IDs (`inf/nv9x.inf`)
+> **Laptop / Mobile Prerequisites:** A hardware **MUX switch / dGPU-direct display mode**
+> (or an external HDMI/DisplayPort output wired directly to the NVIDIA dGPU with BIOS
+> primary VGA routing) is required on Windows 98 SE. MUXless Optimus laptops that expose
+> the dGPU as a `0x0302` 3D Controller without dedicated display output cannot share
+> iGPU scanout under Windows 98 SE. Legacy CSM, `Above 4G Decoding = Disabled`, and
+> `ReBAR = Disabled` (or equivalent `< 4 GB` BAR mapping under VFIO/BIOS) still apply.
 
-- **Ampere `GA102` (`0xC797` 3D, `0xC7B5` CE, `SM 8.6`):** `2203`, `2204`, `2206`, `2207`, `2208`, `220A`, `2216`
-- **Ada Lovelace `AD10x` (`0xC997` 3D, `0xC7B5` CE, `SM 8.9`):** `2684`, `2685`, `2689`, `2702`, `2704`, `2705`, `2709`, `2782`, `2783`, `2786`, `2788`, `2803`, `2805`, `2808`, `2882`
+### Supported PCI IDs (`inf/nv9x.inf` — 85 IDs: 49 desktop + 36 laptop)
+
+- **Ampere `GA102` Desktop (8, `0xC797` 3D, `0xC670` Disp, `0xC7B5` CE, `SM 8.6`):** `2203`, `2204`, `2205`, `2206`, `2207`, `2208`, `220A`, `2216`
+- **Ampere `GA103` / `GA103M` (3, `0xC797`, `SM 8.6`):** Desktop `2414` · Laptop `2420`, `2460`
+- **Ampere `GA104` / `GA104M` (18, `0xC797`, `SM 8.6`):** Desktop `2482`, `2484`, `2486`, `2487`, `2488`, `2489`, `248C`, `248D`, `248E`, `24C7`, `24C8`, `24C9` · Laptop `249C`, `249D`, `24A0`, `24DC`, `24DD`, `24E0`
+- **Ampere `GA106` / `GA106M` (13, `0xC797`, `SM 8.6`):** Desktop `2501`, `2503`, `2504`, `2507`, `2508`, `2509`, `2544` · Laptop `2520`, `2521`, `2523`, `2560`, `2561`, `2563`
+- **Ampere `GA107` / `GA107M` / `GA107BM` (12, `0xC797`, `SM 8.6`):** Desktop `2582`, `2583`, `2584` · Laptop `25A0`, `25A2`, `25A5`, `25AB`, `25AC`, `25E0`, `25E2`, `25E5`, `25EC`
+- **Ada Lovelace `AD102` Desktop (5, `0xC997` 3D, `0xC770` Disp, `0xC7B5` CE, `SM 8.9`):** `2682`, `2684`, `2685`, `2687`, `2689`
+- **Ada Lovelace `AD103` / `AD103M` (7, `0xC997`, `SM 8.9`):** Desktop `2702`, `2703`, `2704`, `2705`, `2709` · Laptop `2717`, `2757`
+- **Ada Lovelace `AD104` / `AD104M` (6, `0xC997`, `SM 8.9`):** Desktop `2782`, `2783`, `2786`, `2788` · Laptop `27A0`, `27E0`
+- **Ada Lovelace `AD106` / `AD106M` (6, `0xC997`, `SM 8.9`):** Desktop `2803`, `2805`, `2808` · Laptop `2820`, `2822`, `2860`
+- **Ada Lovelace `AD107` / `AD107M` (7, `0xC997`, `SM 8.9`):** Desktop `2882` · Laptop `28A0`, `28A1`, `28A3`, `28E0`, `28E1`, `28E3`
+
+> *Note:* **RTX 3050 A Laptop** (`2822`, `28A3`, `28E3`) is marketed under the RTX 30 name but uses **Ada Lovelace** silicon (`AD106M` / `AD107M`, `SM 8.9`, `0xC997`, `0xC770`).
 
 ---
 
@@ -78,7 +95,7 @@ Attach `C:\NV9XBOOT.LOG` for every hardware run.
 | Check | Command / Action | Expected Result | Result |
 |---|---|---|---|
 | Control Panel discovery | *Start → Settings → Control Panel* | Single **"NV9X Graphics"** icon with embedded GPU icon | [ ] |
-| Info tip & metadata | Hover / inspect applet | Displays `"NV9X Graphics"` and RTX 3080/40-series info tip | [ ] |
+| Info tip & metadata | Hover / inspect applet | Displays `"NV9X Graphics"` and RTX 30/40-series info tip | [ ] |
 | Direct tab jump (numeric) | `control.exe nv9x.cpl,,3` | Opens directly on **`3dfx`** tab | [ ] |
 | Direct tab jump (named) | `control.exe nv9x.cpl,,DOS` | Opens directly on **`DOS`** tab | [ ] |
 | Standalone launcher | `rundll32.exe nv9x.cpl,Nv9xOpenControlPanel` | Opens 6-tab modal sheet | [ ] |

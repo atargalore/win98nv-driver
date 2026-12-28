@@ -626,79 +626,102 @@ static int r3_validate_elf_and_digest(nv9x_device_t *dev, void *fh,
     }
     scratch[sec.shstr_size - 1u] = 0u;
 
-    for (i = 0u; i < shnum; ++i) {
-        uint32_t name_off;
-        uint32_t sh_type;
-        uint64_t sh_off;
-        uint64_t sh_sz;
-        const char *name;
+    {
+        uint8_t best_sig_prio = 0u;
+        int want_ada = (dev != NULL && dev->gpu_desc != NULL &&
+                        dev->gpu_desc->is_ada != 0u);
 
-        rc = r3_read_exact(ops, fh, shoff + ((uint64_t)i * (uint64_t)shentsize),
-                           hdr_buf, NV9X_ELF_SHDR_SIZE);
-        if (rc != 0) {
-            goto out;
-        }
-        name_off = r3_rd_le32(hdr_buf + 0x00);
-        sh_type = r3_rd_le32(hdr_buf + 0x04);
-        sh_off = r3_rd_le64(hdr_buf + 0x18);
-        sh_sz = r3_rd_le64(hdr_buf + 0x20);
+        for (i = 0u; i < shnum; ++i) {
+            uint32_t name_off;
+            uint32_t sh_type;
+            uint64_t sh_off;
+            uint64_t sh_sz;
+            const char *name;
 
-        if (sh_type != NV9X_ELF_SHT_NOBITS && sh_sz > 0ULL) {
-            if (sh_off > file_size || sh_sz > (file_size - sh_off)) {
-                (void)nv9x_log_write(dev, "FW_LOAD",
-                                     "truncated ELF section %u in %s",
-                                     (uint32_t)i, path);
-                rc = -EBADMSG;
+            rc = r3_read_exact(ops, fh, shoff + ((uint64_t)i * (uint64_t)shentsize),
+                               hdr_buf, NV9X_ELF_SHDR_SIZE);
+            if (rc != 0) {
                 goto out;
             }
-        }
-        if (name_off >= (uint32_t)sec.shstr_size) {
-            continue;
-        }
-        name = (const char *)(scratch + name_off);
-        if (strcmp(name, ".fwimage") == 0 ||
-            strcmp(name, ".fwsignature_ga10x") == 0 ||
-            strcmp(name, ".fwsignature_ad10x") == 0 ||
-            strcmp(name, ".fwsignature") == 0 ||
-            strcmp(name, ".fwversion") == 0 ||
-            strcmp(name, ".fwbootloader") == 0 ||
-            strcmp(name, ".fwdigest") == 0) {
-            if (sh_type == NV9X_ELF_SHT_NOBITS) {
-                (void)nv9x_log_write(dev, "FW_LOAD",
-                                     "firmware section %s is SHT_NOBITS in %s",
-                                     name, path);
-                rc = -EBADMSG;
-                goto out;
+            name_off = r3_rd_le32(hdr_buf + 0x00);
+            sh_type = r3_rd_le32(hdr_buf + 0x04);
+            sh_off = r3_rd_le64(hdr_buf + 0x18);
+            sh_sz = r3_rd_le64(hdr_buf + 0x20);
+
+            if (sh_type != NV9X_ELF_SHT_NOBITS && sh_sz > 0ULL) {
+                if (sh_off > file_size || sh_sz > (file_size - sh_off)) {
+                    (void)nv9x_log_write(dev, "FW_LOAD",
+                                         "truncated ELF section %u in %s",
+                                         (uint32_t)i, path);
+                    rc = -EBADMSG;
+                    goto out;
+                }
             }
-            if (sh_off > file_size || sh_sz > (file_size - sh_off) ||
-                sh_off > 0xFFFFFFFFULL || sh_sz > 0xFFFFFFFFULL) {
-                (void)nv9x_log_write(dev, "FW_LOAD",
-                                     "firmware section %s out of bounds in %s",
-                                     name, path);
-                rc = -EBADMSG;
-                goto out;
+            if (name_off >= (uint32_t)sec.shstr_size) {
+                continue;
             }
-            if (strcmp(name, ".fwimage") == 0) {
-                sec.fwimage_off = sh_off;
-                sec.fwimage_size = sh_sz;
-                sec.has_fwimage = 1u;
-            } else if (strcmp(name, ".fwsignature_ga10x") == 0 ||
-                       strcmp(name, ".fwsignature_ad10x") == 0 ||
-                       strcmp(name, ".fwsignature") == 0) {
-                sec.fwsig_off = sh_off;
-                sec.fwsig_size = sh_sz;
-                sec.has_fwsig = 1u;
-            } else if (strcmp(name, ".fwversion") == 0) {
-                sec.fwver_off = sh_off;
-                sec.fwver_size = sh_sz;
-                sec.has_fwver = 1u;
-            } else if (strcmp(name, ".fwbootloader") == 0) {
-                sec.boot_off = sh_off;
-                sec.boot_size = sh_sz;
-            } else if (strcmp(name, ".fwdigest") == 0) {
-                sec.digest_off = sh_off;
-                sec.digest_size = sh_sz;
-                sec.has_digest = 1u;
+            name = (const char *)(scratch + name_off);
+            if (strcmp(name, ".fwimage") == 0 ||
+                strcmp(name, ".fwsignature_ga10x") == 0 ||
+                strcmp(name, ".fwsignature_ad10x") == 0 ||
+                strcmp(name, ".fwsignature") == 0 ||
+                strcmp(name, ".fwversion") == 0 ||
+                strcmp(name, ".fwbootloader") == 0 ||
+                strcmp(name, ".fwdigest") == 0) {
+                if (sh_type == NV9X_ELF_SHT_NOBITS) {
+                    (void)nv9x_log_write(dev, "FW_LOAD",
+                                         "firmware section %s is SHT_NOBITS in %s",
+                                         name, path);
+                    rc = -EBADMSG;
+                    goto out;
+                }
+                if (sh_off > file_size || sh_sz > (file_size - sh_off) ||
+                    sh_off > 0xFFFFFFFFULL || sh_sz > 0xFFFFFFFFULL) {
+                    (void)nv9x_log_write(dev, "FW_LOAD",
+                                         "firmware section %s out of bounds in %s",
+                                         name, path);
+                    rc = -EBADMSG;
+                    goto out;
+                }
+                if (strcmp(name, ".fwimage") == 0) {
+                    sec.fwimage_off = sh_off;
+                    sec.fwimage_size = sh_sz;
+                    sec.has_fwimage = 1u;
+                } else if (strcmp(name, ".fwsignature_ga10x") == 0 ||
+                           strcmp(name, ".fwsignature_ad10x") == 0 ||
+                           strcmp(name, ".fwsignature") == 0) {
+                    uint8_t prio = 1u;
+                    if (want_ada) {
+                        if (strcmp(name, ".fwsignature_ad10x") == 0) {
+                            prio = 3u;
+                        } else if (strcmp(name, ".fwsignature") == 0) {
+                            prio = 2u;
+                        }
+                    } else {
+                        if (strcmp(name, ".fwsignature_ga10x") == 0) {
+                            prio = 3u;
+                        } else if (strcmp(name, ".fwsignature") == 0) {
+                            prio = 2u;
+                        }
+                    }
+                    if (prio > best_sig_prio) {
+                        sec.fwsig_off = sh_off;
+                        sec.fwsig_size = sh_sz;
+                        sec.has_fwsig = 1u;
+                        best_sig_prio = prio;
+                    }
+                } else if (strcmp(name, ".fwversion") == 0) {
+                    sec.fwver_off = sh_off;
+                    sec.fwver_size = sh_sz;
+                    sec.has_fwver = 1u;
+                } else if (strcmp(name, ".fwbootloader") == 0) {
+                    sec.boot_off = sh_off;
+                    sec.boot_size = sh_sz;
+                } else if (strcmp(name, ".fwdigest") == 0) {
+                    sec.digest_off = sh_off;
+                    sec.digest_size = sh_sz;
+                    sec.has_digest = 1u;
+                }
             }
         }
     }

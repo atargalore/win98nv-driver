@@ -198,6 +198,53 @@ class TestPackageIntegrity(unittest.TestCase):
             inf_text,
         )
 
+    def test_inf_pci_ids_match_nv9x_config_table(self) -> None:
+        config_path = os.path.join(REPO_ROOT, "src", "common", "nv9x_config.c")
+        with open(INF_PATH, "r", encoding="utf-8") as fh:
+            inf_text = fh.read()
+        with open(config_path, "r", encoding="utf-8") as fh:
+            cfg_text = fh.read()
+
+        model_ids: list[str] = []
+        model_tokens: list[str] = []
+        string_tokens: set[str] = set()
+        section = ""
+        model_re = re.compile(
+            r"^%([A-Za-z0-9_]+)%\s*=\s*NV9X_Install,PCI\\VEN_10DE&DEV_([0-9A-Fa-f]{4})$"
+        )
+        for raw in inf_text.splitlines():
+            line = raw.split(";", 1)[0].strip()
+            if not line:
+                continue
+            if line.startswith("[") and line.endswith("]"):
+                section = line[1:-1].strip().lower()
+                continue
+            if section == "nv9x_models":
+                m = model_re.match(line)
+                self.assertIsNotNone(m, f"Unexpected [NV9X_Models] line: {line}")
+                assert m is not None
+                model_tokens.append(m.group(1))
+                model_ids.append(m.group(2).upper())
+            elif section == "strings" and "=" in line:
+                string_tokens.add(line.split("=", 1)[0].strip())
+
+        self.assertEqual(len(model_ids), len(set(model_ids)), "Duplicate PCI IDs in inf/nv9x.inf")
+        missing_strings = sorted(set(model_tokens) - string_tokens)
+        self.assertEqual(missing_strings, [], f"Missing [Strings] definitions: {missing_strings}")
+
+        cfg_ids = [
+            dev.upper()
+            for dev in re.findall(r"NV9X_(?:GA10X|AD10X)_ENTRY\(\s*0x([0-9A-Fa-f]{4})u", cfg_text)
+        ]
+        self.assertEqual(len(cfg_ids), len(set(cfg_ids)), "Duplicate PCI IDs in nv9x_config.c")
+        self.assertEqual(len(cfg_ids), 85, f"Expected 85 PCI IDs in nv9x_config.c, got {len(cfg_ids)}")
+        self.assertEqual(
+            set(model_ids),
+            set(cfg_ids),
+            f"INF vs nv9x_config.c drift: only_inf={sorted(set(model_ids) - set(cfg_ids))} "
+            f"only_cfg={sorted(set(cfg_ids) - set(model_ids))}",
+        )
+
     def test_non_pe_binary_signatures(self) -> None:
         with open(os.path.join(DIST_DIR, "NV9X.VXD"), "rb") as fh:
             vxd = fh.read()

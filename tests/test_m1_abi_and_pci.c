@@ -100,21 +100,59 @@ static void test_abi_constants_and_offsets(void)
 
 static void test_pci_matrix(void)
 {
-    static const uint16_t ga102_ids[] = {
-        0x2203u, 0x2204u, 0x2206u, 0x2207u, 0x2208u, 0x220Au, 0x2216u
+    static const uint16_t ga10x_ids[] = {
+        /* GA102 Desktop (8) */
+        0x2203u, 0x2204u, 0x2205u, 0x2206u, 0x2207u, 0x2208u, 0x220Au, 0x2216u,
+        /* GA103 / GA103M (3) */
+        0x2414u, 0x2420u, 0x2460u,
+        /* GA104 / GA104M (18) */
+        0x2482u, 0x2484u, 0x2486u, 0x2487u, 0x2488u, 0x2489u,
+        0x248Cu, 0x248Du, 0x248Eu, 0x24C7u, 0x24C8u, 0x24C9u,
+        0x249Cu, 0x249Du, 0x24A0u, 0x24DCu, 0x24DDu, 0x24E0u,
+        /* GA106 / GA106M (13) */
+        0x2501u, 0x2503u, 0x2504u, 0x2507u, 0x2508u, 0x2509u, 0x2544u,
+        0x2520u, 0x2521u, 0x2523u, 0x2560u, 0x2561u, 0x2563u,
+        /* GA107 / GA107M / GA107BM (12) */
+        0x2582u, 0x2583u, 0x2584u,
+        0x25A0u, 0x25A2u, 0x25A5u, 0x25ABu, 0x25ACu,
+        0x25E0u, 0x25E2u, 0x25E5u, 0x25ECu
     };
     static const uint16_t ad10x_ids[] = {
-        0x2684u, 0x2685u, 0x2689u,
-        0x2702u, 0x2704u, 0x2705u, 0x2709u,
-        0x2782u, 0x2783u, 0x2786u, 0x2788u,
-        0x2803u, 0x2805u, 0x2808u, 0x2882u
+        /* AD102 Desktop (5) */
+        0x2682u, 0x2684u, 0x2685u, 0x2687u, 0x2689u,
+        /* AD103 / AD103M (7) */
+        0x2702u, 0x2703u, 0x2704u, 0x2705u, 0x2709u, 0x2717u, 0x2757u,
+        /* AD104 / AD104M (6) */
+        0x2782u, 0x2783u, 0x2786u, 0x2788u, 0x27A0u, 0x27E0u,
+        /* AD106 / AD106M (6) */
+        0x2803u, 0x2805u, 0x2808u, 0x2820u, 0x2822u, 0x2860u,
+        /* AD107 / AD107M (7) */
+        0x2882u, 0x28A0u, 0x28A1u, 0x28A3u, 0x28E0u, 0x28E1u, 0x28E3u
     };
+    const nv9x_gpu_desc_t *d;
 
-    for (size_t i = 0; i < sizeof(ga102_ids) / sizeof(ga102_ids[0]); ++i) {
-        const nv9x_gpu_desc_t *d = nv9x_lookup_pci_id(0x10DEu, ga102_ids[i]);
+    assert(nv9x_pci_table_count == 85u);
+    assert((sizeof(ga10x_ids) / sizeof(ga10x_ids[0])) +
+           (sizeof(ad10x_ids) / sizeof(ad10x_ids[0])) == nv9x_pci_table_count);
+
+    /* Ensure zero duplicate device IDs and non-NULL metadata across table. */
+    for (size_t i = 0; i < nv9x_pci_table_count; ++i) {
+        assert(nv9x_pci_table[i].vendor_id == 0x10DEu);
+        assert(nv9x_pci_table[i].profile_name != NULL);
+        assert(nv9x_pci_table[i].family != NULL);
+        assert(nv9x_pci_table[i].marketing_name != NULL);
+        assert(nv9x_pci_table[i].is_ada <= 1u);
+        for (size_t j = i + 1u; j < nv9x_pci_table_count; ++j) {
+            assert(nv9x_pci_table[i].device_id != nv9x_pci_table[j].device_id);
+        }
+    }
+
+    for (size_t i = 0; i < sizeof(ga10x_ids) / sizeof(ga10x_ids[0]); ++i) {
+        d = nv9x_lookup_pci_id(0x10DEu, ga10x_ids[i]);
         assert(d != NULL);
         assert(d->vendor_id == 0x10DEu);
-        assert(d->device_id == ga102_ids[i]);
+        assert(d->device_id == ga10x_ids[i]);
+        assert(d->is_ada == 0u);
         assert(d->cls_3d == 0xC797u);
         assert(d->cls_compute == 0xC7C0u);
         assert(d->cls_disp == 0xC670u);
@@ -128,14 +166,16 @@ static void test_pci_matrix(void)
         assert(d->cls_disp_cursor == 0xC67Au);
         assert(d->cls_disp_win_imm == 0xC67Bu);
         assert(d->cls_disp_win == 0xC67Eu);
+        assert(d->sm_arch == NV9X_SM_ARCH_GA10X);
         assert(d->sm_arch == 0x86u);
     }
 
     for (size_t i = 0; i < sizeof(ad10x_ids) / sizeof(ad10x_ids[0]); ++i) {
-        const nv9x_gpu_desc_t *d = nv9x_lookup_pci_id(0x10DEu, ad10x_ids[i]);
+        d = nv9x_lookup_pci_id(0x10DEu, ad10x_ids[i]);
         assert(d != NULL);
         assert(d->vendor_id == 0x10DEu);
         assert(d->device_id == ad10x_ids[i]);
+        assert(d->is_ada == 1u);
         assert(d->cls_3d == 0xC997u);
         assert(d->cls_compute == 0xC9C0u);
         assert(d->cls_disp == 0xC770u);
@@ -150,11 +190,55 @@ static void test_pci_matrix(void)
         assert(d->cls_disp_cursor == 0xC67Au);
         assert(d->cls_disp_win_imm == 0xC67Bu);
         assert(d->cls_disp_win == 0xC67Eu);
+        assert(d->sm_arch == NV9X_SM_ARCH_AD10X);
         assert(d->sm_arch == 0x89u);
     }
 
+    /* Representative RTX 30-series desktop & laptop family checks. */
+    d = nv9x_lookup_pci_id(0x10DEu, 0x2503u);
+    assert(d != NULL && strcmp(d->family, "GA106") == 0 && d->cls_3d == 0xC797u && d->sm_arch == 0x86u);
+    d = nv9x_lookup_pci_id(0x10DEu, 0x2520u);
+    assert(d != NULL && strcmp(d->family, "GA106M") == 0 && d->cls_3d == 0xC797u);
+    d = nv9x_lookup_pci_id(0x10DEu, 0x2560u);
+    assert(d != NULL && strcmp(d->family, "GA106M") == 0 && d->cls_3d == 0xC797u);
+    d = nv9x_lookup_pci_id(0x10DEu, 0x249Cu);
+    assert(d != NULL && strcmp(d->family, "GA104M") == 0);
+    d = nv9x_lookup_pci_id(0x10DEu, 0x24DCu);
+    assert(d != NULL && strcmp(d->family, "GA104M") == 0);
+    d = nv9x_lookup_pci_id(0x10DEu, 0x2420u);
+    assert(d != NULL && strcmp(d->family, "GA103M") == 0);
+    d = nv9x_lookup_pci_id(0x10DEu, 0x2460u);
+    assert(d != NULL && strcmp(d->family, "GA103M") == 0);
+    d = nv9x_lookup_pci_id(0x10DEu, 0x2582u);
+    assert(d != NULL && strcmp(d->family, "GA107") == 0);
+    d = nv9x_lookup_pci_id(0x10DEu, 0x25A2u);
+    assert(d != NULL && strcmp(d->family, "GA107M") == 0);
+
+    /* Representative RTX 40-series laptop and Ada-silicon RTX 3050 A checks. */
+    d = nv9x_lookup_pci_id(0x10DEu, 0x2717u);
+    assert(d != NULL && strcmp(d->family, "AD103M") == 0 && d->cls_3d == 0xC997u);
+    d = nv9x_lookup_pci_id(0x10DEu, 0x2757u);
+    assert(d != NULL && strcmp(d->family, "AD103M") == 0 && d->cls_3d == 0xC997u);
+    d = nv9x_lookup_pci_id(0x10DEu, 0x28A0u);
+    assert(d != NULL && strcmp(d->family, "AD107M") == 0);
+    d = nv9x_lookup_pci_id(0x10DEu, 0x28A1u);
+    assert(d != NULL && strcmp(d->family, "AD107M") == 0);
+    d = nv9x_lookup_pci_id(0x10DEu, 0x2822u);
+    assert(d != NULL && strcmp(d->family, "AD106M") == 0 && d->is_ada == 1u &&
+           d->cls_3d == 0xC997u && d->sm_arch == 0x89u);
+    d = nv9x_lookup_pci_id(0x10DEu, 0x28A3u);
+    assert(d != NULL && strcmp(d->family, "AD107M") == 0 && d->is_ada == 1u &&
+           d->cls_3d == 0xC997u && d->sm_arch == 0x89u);
+    d = nv9x_lookup_pci_id(0x10DEu, 0x28E3u);
+    assert(d != NULL && strcmp(d->family, "AD107M") == 0 && d->is_ada == 1u &&
+           d->cls_3d == 0xC997u && d->sm_arch == 0x89u);
+
+    /* Negative lookups: unknown ID, wrong vendor, HD Audio, workstation GL. */
     assert(nv9x_lookup_pci_id(0x10DEu, 0xFFFFu) == NULL);
     assert(nv9x_lookup_pci_id(0x1002u, 0x2206u) == NULL);
+    assert(nv9x_lookup_pci_id(0x10DEu, 0x1AEFu) == NULL);
+    assert(nv9x_lookup_pci_id(0x10DEu, 0x228Eu) == NULL);
+    assert(nv9x_lookup_pci_id(0x10DEu, 0x2230u) == NULL);
 }
 
 static void test_unified_config(void)

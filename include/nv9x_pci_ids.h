@@ -11,7 +11,7 @@ extern "C" {
 
 #define NV9X_PCI_VENDOR_NVIDIA      0x10DEu
 
-/* Shared GPU hardware classes across GA102 and AD10x. */
+/* Shared GPU hardware classes across GA10x (GA102/GA103/GA104/GA106/GA107) and AD10x. */
 #define NV9X_CLS_2D                 0x902Du /* FERMI_TWOD_A */
 #define NV9X_CLS_I2M                0xA140u /* KEPLER_INLINE_TO_MEMORY_B */
 #define NV9X_CLS_CE                 0xC7B5u /* AMPERE_DMA_COPY_B (never 0xC8B5) */
@@ -22,7 +22,7 @@ extern "C" {
 #define NV9X_CLS_DISP_WIN_IMM       0xC67Bu /* GA102_DISP_WINDOW_IMM_CHANNEL_DMA */
 #define NV9X_CLS_DISP_WIN           0xC67Eu /* GA102_DISP_WINDOW_CHANNEL_DMA */
 
-/* Divergent classes: GA102 (ga1xx_gpu, SM86). */
+/* Divergent classes: GA10x (GA102/GA103/GA104/GA106/GA107; ga1xx_gpu, SM86). */
 #define NV9X_CLS_DISP_GA102         0xC670u /* GA102_DISP */
 #define NV9X_CLS_DISP_CORE_GA102    0xC67Du /* GA102_DISP_CORE_CHANNEL_DMA */
 #define NV9X_CLS_3D_AMPERE_B        0xC797u /* AMPERE_B */
@@ -35,6 +35,7 @@ extern "C" {
 #define NV9X_CLS_COMPUTE_ADA_A      0xC9C0u /* ADA_COMPUTE_A */
 
 #define NV9X_SM_ARCH_GA102          0x86u
+#define NV9X_SM_ARCH_GA10X          NV9X_SM_ARCH_GA102
 #define NV9X_SM_ARCH_AD10X          0x89u
 
 typedef struct nv9x_gpu_desc {

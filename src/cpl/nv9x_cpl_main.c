@@ -368,7 +368,7 @@ static void sync_page_to_ui(HWND hwnd, const nv9x_cpl_page_desc_t *desc)
                            (unsigned)s->caps.active_refresh_hz);
             SetDlgItemTextA(hwnd, IDC_NV9X_MODE_INFO, line);
         } else {
-            SetDlgItemTextA(hwnd, IDC_NV9X_GPU_NAME, "GPU: NVIDIA RTX 3080 / 40-Series (Offline)");
+            SetDlgItemTextA(hwnd, IDC_NV9X_GPU_NAME, "GPU: NVIDIA RTX 30/40-Series (Offline)");
             SetDlgItemTextA(hwnd, IDC_NV9X_PCI_ID, "PCI ID: --");
             SetDlgItemTextA(hwnd, IDC_NV9X_VRAM_INFO, "VRAM / BAR1: 256 MB aperture");
             SetDlgItemTextA(hwnd, IDC_NV9X_GSP_STATUS, "GSP-RM r570: OFFLINE");
@@ -739,7 +739,7 @@ static int win32_open_property_sheet(void *ctx, nv9x_cpl_sheet_t *sheet)
     psh.hwndParent = (HWND)ctx;
     psh.hInstance = g_hinst;
     psh.pszIcon = MAKEINTRESOURCEA(IDI_NV9X_CPL);
-    psh.pszCaption = "NVIDIA GeForce RTX 3080 / RTX 40xx (NV9X) Properties";
+    psh.pszCaption = "NVIDIA GeForce RTX 30/40-Series (NV9X) Properties";
     psh.nPages = sheet->page_count;
     psh.nStartPage = (sheet->initial_tab < sheet->page_count) ? sheet->initial_tab : 0u;
     psh.phpage = hpages;

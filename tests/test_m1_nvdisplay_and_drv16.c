@@ -586,8 +586,8 @@ static void test_nv9x_inf_contents(void)
     assert(inf_bytes != NULL && inf_sz > 256u);
     inf = (const char *)inf_bytes;
 
-    /* All 22 10DE PCI IDs */
-    assert(nv9x_pci_table_count == 22u);
+    /* All 85 10DE PCI IDs */
+    assert(nv9x_pci_table_count == 85u);
     for (i = 0u; i < nv9x_pci_table_count; ++i) {
         char token[64];
         snprintf(token, sizeof(token), "PCI\\VEN_10DE&DEV_%04X",

@@ -1,6 +1,6 @@
 @echo off
 REM SPDX-License-Identifier: MIT
-REM NV9X Windows 98 SE Driver Staging Script (GA102 / AD10x)
+REM NV9X Windows 98 SE Driver Staging Script (GA10x / AD10x)
 
 echo ================================================================
 echo  NV9X Windows 98 SE Graphics Driver Staging Utility

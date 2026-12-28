@@ -174,7 +174,7 @@ const unsigned char *NV9X_GL_API nv9x_gl_get_string(unsigned int name)
         if (ws->sm_arch == NV9X_SM_ARCH_AD10X) {
             return (const unsigned char *)"GeForce RTX 40-Series (AD10x) Mesa nvc0";
         }
-        return (const unsigned char *)"GeForce RTX 3080 (GA102) Mesa nvc0";
+        return (const unsigned char *)"GeForce RTX 30-Series (GA10x) Mesa nvc0";
     case NV9X_GL_VERSION:
         return (const unsigned char *)nv9x_gl_winsys_get_version(ws);
     case NV9X_GL_EXTENSIONS:

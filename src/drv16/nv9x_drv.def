@@ -1,5 +1,5 @@
 LIBRARY         NV9X
-DESCRIPTION     'NV9X Windows 98 SE 16-bit Display Driver (GA102/AD10x)'
+DESCRIPTION     'NV9X Windows 98 SE 16-bit Display Driver (GA10x/AD10x)'
 EXETYPE         WINDOWS
 PROTMODE
 CODE            PRELOAD MOVEABLE DISCARDABLE

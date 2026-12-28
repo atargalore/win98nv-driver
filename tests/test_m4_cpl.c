@@ -399,7 +399,7 @@ static void test_cpl_applet_inquire_and_startwparms_tab_select(void)
     assert(new_info.dwSize == sizeof(NEWCPLINFOA));
     assert(new_info.hIcon != NULL);
     assert(strcmp(new_info.szName, "NV9X Graphics") == 0);
-    assert(strstr(new_info.szInfo, "RTX 3080") != NULL);
+    assert(strstr(new_info.szInfo, "RTX 30/40") != NULL);
 
     for (i = 0u; i < sizeof(cases) / sizeof(cases[0]); ++i) {
         env.last_initial_tab = 999u;

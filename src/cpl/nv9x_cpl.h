@@ -108,8 +108,8 @@
 #define NV9X_CPL_PAGE_COUNT         6u
 
 #define NV9X_CPL_NAME               "NV9X Graphics"
-#define NV9X_CPL_INFO               "Configure NVIDIA RTX 3080 / RTX 40-Series Display, Direct3D, OpenGL, 3dfx, PowerVR, and DOS settings"
-#define NV9X_CPL_INFO_SHORT         "Configure RTX 3080 / RTX 40xx, D3D, GL, 3dfx, PowerVR & DOS"
+#define NV9X_CPL_INFO               "Configure NVIDIA RTX 30/40-Series Display, Direct3D, OpenGL, 3dfx, PowerVR, and DOS settings"
+#define NV9X_CPL_INFO_SHORT         "Configure RTX 30/40-Series, D3D, GL, 3dfx, PowerVR & DOS"
 #define NV9X_CPL_REG_ROOT           "Software\\NV9X"
 
 #ifndef RC_INVOKED

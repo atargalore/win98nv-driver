@@ -1,8 +1,8 @@
-# NV9X — Windows 98 SE Graphics Driver Stack for NVIDIA GeForce RTX 3080 & RTX 40-Series
+# NV9X — Windows 98 SE Graphics Driver Stack for NVIDIA GeForce RTX 30-Series & RTX 40-Series
 
-An MIT-licensed, hardware-accelerated **Windows 98 SE (`4.10.2222A`)** graphics driver stack targeting **Desktop NVIDIA GeForce RTX 3080 (`GA102`)** and **RTX 40-series (`AD102`–`AD107`, including SUPER SKUs)**. Built on published MIT-licensed open-source NVIDIA interfaces (`drm/nouveau` GSP-RM `r570`, `NVIDIA/open-gpu-kernel-modules` `570.x` headers, Mesa `nvc0`/NAK encoding docs, and Imagination `powervr-graphics/PowerVR-Series1`).
+An MIT-licensed, hardware-accelerated **Windows 98 SE (`4.10.2222A`)** graphics driver stack targeting consumer **NVIDIA GeForce RTX 30-series (`GA102`–`GA107`, desktop & laptop)** and **RTX 40-series (`AD102`–`AD107`, desktop & laptop, including SUPER and Max-Q SKUs)**. Built on published MIT-licensed open-source NVIDIA interfaces (`drm/nouveau` GSP-RM `r570`, `NVIDIA/open-gpu-kernel-modules` `570.x` headers, Mesa `nvc0`/NAK encoding docs, and Imagination `powervr-graphics/PowerVR-Series1`).
 
-> **Status (`v1.0.0.1` — offline-verified):** All 13 driver binaries cross-compile cleanly on Linux with Open Watcom v2, NASM, and MinGW-w64 i686, and pass `16/16` CTest host/mock suites + `10/10` Python integrity tests. No physical Windows 98 SE + RTX hardware test pass has been run yet — see [`docs/HARDWARE_TEST_MATRIX.md`](docs/HARDWARE_TEST_MATRIX.md) for bare-metal bring-up checklists and the remaining live-hardware items.
+> **Status (`v1.0.0.1` — offline-verified):** All 13 driver binaries cross-compile cleanly on Linux with Open Watcom v2, NASM, and MinGW-w64 i686, and pass `16/16` CTest host/mock suites + `11/11` Python integrity tests. No physical Windows 98 SE + RTX hardware test pass has been run yet — see [`docs/HARDWARE_TEST_MATRIX.md`](docs/HARDWARE_TEST_MATRIX.md) for bare-metal bring-up checklists and the remaining live-hardware items.
 
 ## Download Prebuilt Release
 
@@ -25,27 +25,35 @@ All 13 release files are bound together by a single frozen Ring-0 ABI (`include/
 | **Control Panel & Display Properties** | `NV9X.CPL` | Dual-entry 32-bit PE `.cpl` + COM `IShellPropSheetExt` (`{7D90C001-4E56-3958-9853-454746583031}`) appearing both in the regular Windows 98 Control Panel (**"NV9X Graphics"**, with `CPL_STARTWPARMS` tab jump) and under right-click Desktop → *Properties* → *Settings* → *Advanced...* with 6 deduplicated tabs (**`NV9X`**, **`Direct3D`**, **`OpenGL`**, **`3dfx`**, **`PowerVR`**, **`DOS`**), Safe-Mode/VGA handling, `SGLHW.INI` sync, *Restore Defaults*, and live *Apply*. |
 | **Installer** | `NV9X.INF`, `INSTALL.BAT` | Windows 98 SE INF installer copying all 13 files, seeding `HKLM\Software\NV9X\*`, and registering `nv9x.cpl` under both `PropertySheetHandlers` keys. |
 
-## Supported GPUs (`VEN_10DE`, 22 PCI IDs)
+## Supported GPUs (`VEN_10DE`, 85 PCI IDs — 49 Desktop + 36 Laptop)
 
-| Family | Architecture / 3D Class | Device IDs & SKUs |
-|---|---|---|
-| **Ampere `GA102`** (`7`) | `SM86` / `0xC797` | `2203` RTX 3090 Ti · `2204` RTX 3090 · `2206` RTX 3080 10GB · `2207` RTX 3070 Ti GA102 · `2208` RTX 3080 Ti · `220A` RTX 3080 12GB · `2216` RTX 3080 LHR |
-| **Ada `AD102`** (`3`) | `SM89` / `0xC997` | `2684` RTX 4090 · `2685` RTX 4090 D · `2689` RTX 4070 Ti SUPER AD102 |
-| **Ada `AD103`** (`4`) | `SM89` / `0xC997` | `2702` RTX 4080 SUPER · `2704` RTX 4080 · `2705` RTX 4070 Ti SUPER · `2709` RTX 4070 AD103 |
-| **Ada `AD104`** (`4`) | `SM89` / `0xC997` | `2782` RTX 4070 Ti · `2783` RTX 4070 SUPER · `2786` RTX 4070 · `2788` RTX 4060 Ti AD104 |
-| **Ada `AD106` / `AD107`** (`4`) | `SM89` / `0xC997` | `2803` RTX 4060 Ti 8GB · `2805` RTX 4060 Ti 16GB · `2808` RTX 4060 AD106 · `2882` RTX 4060 |
+| Family | Arch / 3D Class | Desktop IDs | Laptop / Max-Q (`+0x40`) IDs |
+|---|---|---|---|
+| **Ampere `GA102`** (`8`) | `SM86` / `0xC797` | `2203` RTX 3090 Ti · `2204` RTX 3090 · `2205` RTX 3080 Ti 20GB · `2206` RTX 3080 10GB · `2207` RTX 3070 Ti GA102 · `2208` RTX 3080 Ti · `220A` RTX 3080 12GB · `2216` RTX 3080 LHR | — |
+| **Ampere `GA103`/`GA103M`** (`3`) | `SM86` / `0xC797` | `2414` RTX 3060 Ti GA103 | `2420`/`2460` RTX 3080 Ti Laptop |
+| **Ampere `GA104`/`GA104M`** (`18`) | `SM86` / `0xC797` | `2482` RTX 3070 Ti · `2484` RTX 3070 · `2486` RTX 3060 Ti · `2487` RTX 3060 GA104 · `2488` RTX 3070 LHR · `2489` RTX 3060 Ti LHR · `248C` RTX 3070 Ti · `248D` RTX 3070 · `248E` RTX 3060 Ti · `24C7` RTX 3060 8GB · `24C8` RTX 3070 GDDR6X · `24C9` RTX 3060 Ti GDDR6X | `249C`/`24DC` RTX 3080 Laptop · `249D`/`24DD` RTX 3070 Laptop · `24A0`/`24E0` RTX 3070 Ti Laptop |
+| **Ampere `GA106`/`GA106M`** (`13`) | `SM86` / `0xC797` | `2501`/`2503`/`2504`/`2509`/`2544` RTX 3060 · `2507` RTX 3050 · `2508` RTX 3050 OEM | `2520`/`2560`, `2521`/`2561` RTX 3060 Laptop · `2523`/`2563` RTX 3050 Ti Laptop |
+| **Ampere `GA107`/`GA107M`/`BM`** (`12`) | `SM86` / `0xC797` | `2582` RTX 3050 8GB · `2583` RTX 3050 4GB · `2584` RTX 3050 6GB | `25A0`/`25E0` RTX 3050 Ti Laptop · `25A2`/`25E2`, `25A5`/`25E5` RTX 3050 Laptop · `25AB` RTX 3050 4GB Laptop · `25AC`/`25EC` RTX 3050 6GB Laptop |
+| **Ada `AD102`** (`5`) | `SM89` / `0xC997` | `2682` RTX 4090 Ti · `2684` RTX 4090 · `2685` RTX 4090 D · `2687` RTX 4080 AD102 · `2689` RTX 4070 Ti SUPER AD102 | — |
+| **Ada `AD103`/`AD103M`** (`7`) | `SM89` / `0xC997` | `2702`/`2703` RTX 4080 SUPER · `2704` RTX 4080 · `2705` RTX 4070 Ti SUPER · `2709` RTX 4070 AD103 | `2717`/`2757` RTX 4090 Laptop |
+| **Ada `AD104`/`AD104M`** (`6`) | `SM89` / `0xC997` | `2782` RTX 4070 Ti · `2783` RTX 4070 SUPER · `2786` RTX 4070 · `2788` RTX 4060 Ti AD104 | `27A0`/`27E0` RTX 4080 Laptop |
+| **Ada `AD106`/`AD106M`** (`6`) | `SM89` / `0xC997` | `2803` RTX 4060 Ti 8GB · `2805` RTX 4060 Ti 16GB · `2808` RTX 4060 AD106 | `2820`/`2860` RTX 4070 Laptop · `2822` RTX 3050 A Laptop\* |
+| **Ada `AD107`/`AD107M`** (`7`) | `SM89` / `0xC997` | `2882` RTX 4060 | `28A0`/`28E0` RTX 4060 Laptop · `28A1`/`28E1` RTX 4050 Laptop · `28A3`/`28E3` RTX 3050 A Laptop\* |
+
+*\*RTX 3050 A Laptop (`2822`, `28A3`, `28E3`) uses **Ada Lovelace** silicon (`AD106M`/`AD107M`, `SM89`, `0xC997`, `0xC770`). Workstation `GL`/`GLM` RTX A-series / Ada Generation cards, CMP mining cards, HD Audio controllers, and engineering samples are excluded.*
 
 Shared GPU classes across both families include `FERMI_TWOD_A` (`0x902D`), `KEPLER_INLINE_TO_MEMORY_B` (`0xA140`), `AMPERE_DMA_COPY_B` (`0xC7B5`, never Hopper `0xC8B5`), `AMPERE_CHANNEL_GPFIFO_A` (`0xC56F`), `GA102_DISP_CURSOR` (`0xC67A`), and `GA102_DISP_WINDOW_CHANNEL_DMA` (`0xC67E`).
 
 ## BIOS Requirements & Installation (Windows 98 SE)
 
 1. **BIOS / UEFI setup:** Boot in **CSM / Legacy BIOS** mode with **Above 4G Decoding = Disabled** and **Resizable BAR = Disabled** (`NV9X.VXD` fails closed to `C:\NV9XBOOT.LOG` if `BAR0` or `BAR1` is mapped `>= 4 GB` or `BAR1 < 256 MB`).
-2. **Stage GSP firmware locally (not bundled):** Proprietary NVIDIA firmware blobs are never committed or shipped in this repository. Extract `570.x` `GSPGA10X.BIN` locally from your own NVIDIA `570.x` driver or `linux-firmware` archive:
+2. **Laptop display routing:** Laptops require a hardware **MUX switch / dGPU-direct mode** (or an external display wired directly to the NVIDIA dGPU with BIOS primary VGA routing). MUXless Optimus laptops (`0x0302` 3D Controller without display output) cannot share iGPU scanout under Windows 98 SE.
+3. **Stage GSP firmware locally (not bundled):** Proprietary NVIDIA firmware blobs are never committed or shipped in this repository. Extract `570.x` `GSPGA10X.BIN` locally from your own NVIDIA `570.x` driver or `linux-firmware` archive:
    ```bash
    python3 tools/extract_gsp_firmware.py --help
    ```
    Copy the resulting `GSPGA10X.BIN` to `C:\WINDOWS\SYSTEM\GSPGA10X.BIN` (or alongside `INSTALL.BAT`).
-3. **Install:** Extract `nv9x-win98se-v1.0.0.1.zip`, run `INSTALL.BAT`, then in Windows 98 SE open **Device Manager → Display adapters → Update Driver → Have Disk...** and select `C:\DRIVERS\NV9X\NV9X.INF`. Reboot and review `C:\NV9XBOOT.LOG`.
+4. **Install:** Extract `nv9x-win98se-v1.0.0.1.zip`, run `INSTALL.BAT`, then in Windows 98 SE open **Device Manager → Display adapters → Update Driver → Have Disk...** and select `C:\DRIVERS\NV9X\NV9X.INF`. Reboot and review `C:\NV9XBOOT.LOG`.
 
 ## Remaining Bare-Metal Bring-Up Items
 
